@@ -140,6 +140,71 @@ describe("locked brief Markdown", () => {
     );
   });
 
+  it.each([
+    `User content\n${LOCKED_BRIEF_START}\nunfinished  \n \t`,
+    `User content\n${LOCKED_BRIEF_END}\n  \n`,
+    `${LOCKED_BRIEF_END}\nreversed\n${LOCKED_BRIEF_START}\n \t`,
+  ])("preserves trailing whitespace in malformed marker content", (description) => {
+    expect(upsertLockedBriefSection(description, makeBrief())).toBe(
+      `${description}\n\n${expectedSection}`,
+    );
+  });
+
+  it("neutralizes reserved markers in every rendered free-text field", () => {
+    const markerText = `${LOCKED_BRIEF_START} and ${LOCKED_BRIEF_END}`;
+    const result = formatLockedBrief(
+      makeBrief({
+        why: markerText,
+        what: markerText,
+        constraints: [markerText],
+        decisions: [
+          {
+            question: markerText,
+            decision: markerText,
+            rationale: markerText,
+          },
+        ],
+        open_questions: [markerText],
+        out_of_scope: [markerText],
+      }),
+    );
+
+    expect(result.split(LOCKED_BRIEF_START)).toHaveLength(2);
+    expect(result.split(LOCKED_BRIEF_END)).toHaveLength(2);
+    expect(result).toContain("&lt;!-- paperclip-chat:locked-brief:start --&gt;");
+    expect(result).toContain("&lt;!-- paperclip-chat:locked-brief:end --&gt;");
+  });
+
+  it("keeps multiline values inside their intended Markdown fields", () => {
+    const result = formatLockedBrief(
+      makeBrief({
+        why: "Why line one\n## injected why heading",
+        what: "What line one\n- injected what item",
+        constraints: ["Constraint line one\n## injected constraint heading"],
+        decisions: [
+          {
+            question: "Question line one\n## injected question heading",
+            decision: "Decision line one\n- injected decision item",
+            rationale: "Rationale line one\n## injected rationale heading",
+          },
+        ],
+        open_questions: ["Open line one\n- injected open item"],
+        out_of_scope: ["Scope line one\n## injected scope heading"],
+      }),
+    );
+
+    expect(result).toContain("Why line one<br>## injected why heading");
+    expect(result).toContain("What line one<br>- injected what item");
+    expect(result).toContain("- Constraint line one<br>## injected constraint heading");
+    expect(result).toContain("#### Question line one<br>## injected question heading");
+    expect(result).toContain("- Decision: Decision line one<br>- injected decision item");
+    expect(result).toContain("- Rationale: Rationale line one<br>## injected rationale heading");
+    expect(result).toContain("- Open line one<br>- injected open item");
+    expect(result).toContain("- Scope line one<br>## injected scope heading");
+    expect(result).not.toContain("\n## injected");
+    expect(result).not.toContain("\n- injected");
+  });
+
   it("replaces repeatedly without adding another complete marker pair", () => {
     const first = upsertLockedBriefSection("User content", makeBrief());
     const updated = makeBrief({ why: "Align everyone on the revised goal." });

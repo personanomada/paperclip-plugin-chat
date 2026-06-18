@@ -4,8 +4,24 @@ export const LOCKED_BRIEF_START =
   "<!-- paperclip-chat:locked-brief:start -->";
 export const LOCKED_BRIEF_END = "<!-- paperclip-chat:locked-brief:end -->";
 
+const ESCAPED_LOCKED_BRIEF_START =
+  "&lt;!-- paperclip-chat:locked-brief:start --&gt;";
+const ESCAPED_LOCKED_BRIEF_END =
+  "&lt;!-- paperclip-chat:locked-brief:end --&gt;";
+
+function formatBriefText(value: string): string {
+  return value
+    .split(LOCKED_BRIEF_START)
+    .join(ESCAPED_LOCKED_BRIEF_START)
+    .split(LOCKED_BRIEF_END)
+    .join(ESCAPED_LOCKED_BRIEF_END)
+    .replace(/\r\n|\r|\n/g, "<br>");
+}
+
 function formatList(items: string[]): string {
-  return items.length === 0 ? "None" : items.map((item) => `- ${item}`).join("\n");
+  return items.length === 0
+    ? "None"
+    : items.map((item) => `- ${formatBriefText(item)}`).join("\n");
 }
 
 function formatDecisions(brief: GrillBrief): string {
@@ -14,7 +30,7 @@ function formatDecisions(brief: GrillBrief): string {
   return brief.decisions
     .map(
       ({ question, decision, rationale }) =>
-        `#### ${question}\n- Decision: ${decision}\n- Rationale: ${rationale}`,
+        `#### ${formatBriefText(question)}\n- Decision: ${formatBriefText(decision)}\n- Rationale: ${formatBriefText(rationale)}`,
     )
     .join("\n\n");
 }
@@ -24,10 +40,10 @@ export function formatLockedBrief(brief: GrillBrief): string {
 ## Locked brief
 
 ### Why
-${brief.why}
+${formatBriefText(brief.why)}
 
 ### What
-${brief.what}
+${formatBriefText(brief.what)}
 
 ### Constraints
 ${formatList(brief.constraints)}
@@ -60,6 +76,10 @@ export function upsertLockedBriefSection(
       section +
       current.slice(endIndex + LOCKED_BRIEF_END.length)
     );
+  }
+
+  if (startCount > 0 || endCount > 0) {
+    return `${current}\n\n${section}`;
   }
 
   const trimmed = current.replace(/\s+$/, "");

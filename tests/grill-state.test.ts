@@ -60,6 +60,38 @@ describe("goal brief state", () => {
     expect(brief).toEqual(original);
   });
 
+  it("deeply snapshots the supplied brief against later caller mutation", () => {
+    const supplied = structuredClone(brief);
+    const original = structuredClone(supplied);
+    const record = createLockedRecord(
+      "goal-123",
+      supplied,
+      "agent-7",
+      "2026-06-18T08:00:00.000Z",
+    );
+
+    supplied.why = "Changed why.";
+    supplied.constraints.push("A new constraint.");
+    supplied.decisions[0].question = "Changed question?";
+    supplied.decisions[0].decision = "Changed decision.";
+    supplied.decisions[0].rationale = "Changed rationale.";
+    supplied.decisions.push({
+      question: "Another question?",
+      decision: "Another decision.",
+      rationale: "Another rationale.",
+    });
+    supplied.open_questions.push("Another open question?");
+    supplied.out_of_scope.push("Another exclusion.");
+
+    expect(record.brief).toEqual(original);
+    expect(record.brief).not.toBe(supplied);
+    expect(record.brief?.constraints).not.toBe(supplied.constraints);
+    expect(record.brief?.decisions).not.toBe(supplied.decisions);
+    expect(record.brief?.decisions[0]).not.toBe(supplied.decisions[0]);
+    expect(record.brief?.open_questions).not.toBe(supplied.open_questions);
+    expect(record.brief?.out_of_scope).not.toBe(supplied.out_of_scope);
+  });
+
   it("rejects a brief bound to a different goal", () => {
     expect(() =>
       createLockedRecord(

@@ -36,10 +36,18 @@ export function createLockedRecord(
     );
   }
 
+  const storedBrief: GrillBrief = {
+    ...brief,
+    constraints: [...brief.constraints],
+    decisions: brief.decisions.map((decision) => ({ ...decision })),
+    open_questions: [...brief.open_questions],
+    out_of_scope: [...brief.out_of_scope],
+  };
+
   return {
     goalId,
     status: "locked",
-    brief,
+    brief: storedBrief,
     lockedBy,
     lockedAt,
   };
