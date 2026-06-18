@@ -199,16 +199,30 @@ function isBrief(value: unknown): value is GrillBrief {
 
 export function parseGrillPayloads(text: string): GrillPayload[] {
   const payloads: GrillPayload[] = [];
-  const normalizedText = text.replace(/\r\n/g, "\n");
-  const fencedJson = /^[\t ]*```json[\t ]*\n([\s\S]*?)\n[\t ]*```[\t ]*$/gm;
+  const openingFence = /^[\t ]*```json[\t ]*$/;
+  const closingFence = /^[\t ]*```[\t ]*$/;
+  let blockLines: string[] | null = null;
 
-  for (const match of normalizedText.matchAll(fencedJson)) {
+  for (const line of text.split(/\r?\n/)) {
+    if (openingFence.test(line)) {
+      blockLines = [];
+      continue;
+    }
+
+    if (blockLines === null) continue;
+    if (!closingFence.test(line)) {
+      blockLines.push(line);
+      continue;
+    }
+
     try {
-      const value: unknown = JSON.parse(match[1]);
+      const value: unknown = JSON.parse(blockLines.join("\n"));
       if (isQuestionBatch(value) || isBrief(value)) payloads.push(value);
     } catch {
       // Malformed protocol blocks remain ordinary assistant text.
     }
+
+    blockLines = null;
   }
 
   return payloads;

@@ -93,6 +93,18 @@ describe("Grill-Me protocol", () => {
     },
   );
 
+  it.each(["single_choice", "multi_choice"])(
+    "rejects %s questions with empty options",
+    (kind) => {
+      const choiceWithEmptyOptions = {
+        ...questionBatch,
+        questions: [{ ...questionBatch.questions[0], kind, options: [] }],
+      };
+
+      expect(parseGrillPayloads(fenced(choiceWithEmptyOptions))).toEqual([]);
+    },
+  );
+
   it("rejects free_text questions with options", () => {
     const freeTextWithOptions = {
       ...questionBatch,
@@ -119,6 +131,42 @@ describe("Grill-Me protocol", () => {
 
   it.each([0, -1, 1.5])("rejects non-positive or non-integer layer %s", (layer) => {
     expect(parseGrillPayloads(fenced({ ...questionBatch, layer }))).toEqual([]);
+  });
+
+  it.each([-1, 1.5])(
+    "rejects invalid layers_remaining_estimate %s",
+    (layersRemainingEstimate) => {
+      expect(
+        parseGrillPayloads(
+          fenced({
+            ...questionBatch,
+            layers_remaining_estimate: layersRemainingEstimate,
+          }),
+        ),
+      ).toEqual([]);
+    },
+  );
+
+  it.each([
+    [
+      "question ID",
+      {
+        ...questionBatch,
+        questions: [{ ...questionBatch.questions[0], id: " \t" }],
+      },
+    ],
+    ["brief why", { ...brief, why: "   " }],
+  ])("rejects whitespace-only %s strings", (_field, payload) => {
+    expect(parseGrillPayloads(fenced(payload))).toEqual([]);
+  });
+
+  it.each([
+    ["constraints", { ...brief, constraints: [42] }],
+    ["decisions", { ...brief, decisions: ["invalid"] }],
+    ["open_questions", { ...brief, open_questions: [false] }],
+    ["out_of_scope", { ...brief, out_of_scope: [null] }],
+  ])("rejects malformed %s array members", (_field, payload) => {
+    expect(parseGrillPayloads(fenced(payload))).toEqual([]);
   });
 
   it("returns only recognized valid fenced JSON blocks", () => {
@@ -163,6 +211,12 @@ describe("Grill-Me protocol", () => {
     expect(parseGrillPayloads(text)).toEqual([questionBatch]);
   });
 
+  it("recovers from many unterminated openers and parses the next complete block", () => {
+    const text = `${"```json\n".repeat(5_000)}${fenced(questionBatch)}`;
+
+    expect(parseGrillPayloads(text)).toEqual([questionBatch]);
+  });
+
   it("builds one complete grill_answers payload", () => {
     expect(
       buildGrillAnswers(2, [
@@ -191,5 +245,30 @@ describe("Grill-Me protocol", () => {
     expect(prependGrillPrompt("Discuss scope", "goal-1")).toBe(
       `${GRILL_PROMPT}\n\nBound goal ID: goal-1\n\nHuman message:\nDiscuss scope`,
     );
+  });
+
+  it("ships the exact approved Grill-Me prompt", () => {
+    expect(GRILL_PROMPT).toBe(`You are running an alignment session. Interview the human relentlessly about
+every aspect of this plan until you reach shared understanding. Walk down each
+branch of the design decision tree, resolving dependencies between decisions.
+
+Batch your questions by dependency layer. Ask every *independent* question for
+the current layer together in one batch. Do not ask a dependent question until
+the answers it depends on are resolved. Do not ask strictly one at a time.
+
+For every question, provide your recommended answer. If a question can be
+answered by exploring the codebase, explore the codebase and answer it yourself
+instead of asking.
+
+If an approach looks wrong, say so clearly with specific reasons. Keep pushing
+as long as you have a valid technical, product, or strategic concern. Concede
+only when the human explicitly overrules you. Do not be contrarian for its own
+sake.
+
+Emit questions ONLY as a fenced json block of type \`grill_questions\` using the
+agreed schema. When you have reached shared understanding, stop interviewing
+and emit a single fenced json block of type \`grill_brief\` summarizing the
+agreed contract: why, what, constraints, decisions with rationale, open
+questions, and out of scope. Do not emit any other JSON types.`);
   });
 });
