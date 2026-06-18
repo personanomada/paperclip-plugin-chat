@@ -63,6 +63,18 @@ async function createThread(harness: TestHarness, mode: "chat" | "grill" = "chat
   });
 }
 
+function grillQuestions(layer = 1) {
+  return `\`\`\`json\n${JSON.stringify({
+    type: "grill_questions", layer, rationale: "Start",
+    questions: [{ id: `q${layer}`, question: "Ship?", recommendation: "Ship", kind: "free_text" }],
+    layers_remaining_estimate: 0,
+  })}\n\`\`\``;
+}
+
+function deliveryState(harness: TestHarness, stateKey: string) {
+  return harness.getState({ scopeKind: "company", scopeId: companyId, stateKey });
+}
+
 async function waitForSession(harness: TestHarness, threadId: string): Promise<string> {
   for (let attempt = 0; attempt < 50; attempt++) {
     const threads = await harness.getData<ChatThread[]>("threads", { companyId });
@@ -141,6 +153,34 @@ describe("worker Grill-Me integration", () => {
 
     expect(harness.activity.filter((entry) => entry.entityId === goalId)).toHaveLength(1);
     expect(pendingEvents).toHaveLength(1);
+  });
+
+  it.each(["activity", "event"] as const)("retries only failed %s delivery for pending alignment", async (failedChannel) => {
+    const pendingEvents: unknown[] = [];
+    harness.ctx.events.on("plugin.paperclip-chat.alignment.pending", async (event) => { pendingEvents.push(event.payload); });
+    const originalLog = harness.ctx.activity.log.bind(harness.ctx.activity);
+    const originalEmit = harness.ctx.events.emit.bind(harness.ctx.events);
+    let fail = true;
+    harness.ctx.activity.log = async (entry) => {
+      if (failedChannel === "activity" && entry.metadata?.event === "alignment.pending" && fail) throw new Error("activity unavailable");
+      return originalLog(entry);
+    };
+    harness.ctx.events.emit = async (name, cid, payload) => {
+      if (failedChannel === "event" && name === "alignment.pending" && fail) throw new Error("event unavailable");
+      return originalEmit(name, cid, payload);
+    };
+
+    const first = await createThread(harness, "grill", goalId);
+    expect(await harness.getData("briefStatus", { companyId, goalId })).toMatchObject({ status: "pending" });
+    expect((await harness.getData<ChatThread[]>("threads", { companyId })).some((thread) => thread.id === first.id)).toBe(true);
+    fail = false;
+    await createThread(harness, "grill", goalId);
+
+    expect(harness.activity.filter((entry) => entry.metadata?.event === "alignment.pending")).toHaveLength(1);
+    expect(pendingEvents).toHaveLength(1);
+    expect(deliveryState(harness, `alignment-pending-delivery:${goalId}`)).toEqual({
+      threadId: first.id, activityDelivered: true, eventDelivered: true,
+    });
   });
 
   it("records the authenticated user as creator", async () => {
@@ -304,7 +344,117 @@ describe("worker Grill-Me integration", () => {
     expect((await harness.getData<ChatThread[]>("threads", { companyId })).find((item) => item.id === thread.id)?.status).toBe("idle");
   });
 
-  it("serializes concurrent notifications for the same thread and layer", async () => {
+  it.each(["activity", "event"] as const)("retries only failed %s delivery for an awaiting layer", async (failedChannel) => {
+    const thread = await createThread(harness, "grill", goalId);
+    const notifications: unknown[] = [];
+    harness.ctx.events.on("plugin.paperclip-chat.grill.awaiting_human", async (event) => { notifications.push(event.payload); });
+    const originalLog = harness.ctx.activity.log.bind(harness.ctx.activity);
+    const originalEmit = harness.ctx.events.emit.bind(harness.ctx.events);
+    let fail = true;
+    harness.ctx.activity.log = async (entry) => {
+      if (failedChannel === "activity" && entry.metadata?.event === "grill.awaiting_human" && fail) throw new Error("activity unavailable");
+      return originalLog(entry);
+    };
+    harness.ctx.events.emit = async (name, cid, payload) => {
+      if (failedChannel === "event" && name === "grill.awaiting_human" && fail) throw new Error("event unavailable");
+      return originalEmit(name, cid, payload);
+    };
+
+    await completeMessage(harness, thread, grillQuestions());
+    fail = false;
+    await completeMessage(harness, thread, grillQuestions());
+
+    expect(harness.activity.filter((entry) => entry.metadata?.event === "grill.awaiting_human")).toHaveLength(1);
+    expect(notifications).toHaveLength(1);
+    expect(deliveryState(harness, `grill-awaiting-human:${thread.id}:1`)).toEqual({
+      activityDelivered: true, eventDelivered: true,
+    });
+  });
+
+  it("admits only one concurrent send and does not persist the rejected message", async () => {
+    const thread = await createThread(harness);
+    const originalCreate = harness.ctx.agents.sessions.create.bind(harness.ctx.agents.sessions);
+    let createCount = 0;
+    let sendCount = 0;
+    harness.ctx.agents.sessions.create = async (...args) => {
+      createCount += 1;
+      return originalCreate(...args);
+    };
+    let finishFirst: (() => void) | undefined;
+    harness.ctx.agents.sessions.sendMessage = async (sessionId, _cid, opts) => {
+      sendCount += 1;
+      finishFirst = () => opts.onEvent?.({ sessionId, eventType: "done" });
+      return { runId: "run-1" };
+    };
+
+    const first = harness.performAction("sendMessage", { companyId, threadId: thread.id, message: "first" });
+    const sessionId = await waitForSession(harness, thread.id);
+    await expect(harness.performAction("sendMessage", { companyId, threadId: thread.id, message: "second" }))
+      .rejects.toThrow("Thread is already running");
+    expect(sessionId).toBeTruthy();
+    finishFirst?.();
+    await first;
+
+    expect(createCount).toBe(1);
+    expect(sendCount).toBe(1);
+    expect((await harness.getData<ChatMessage[]>("messages", { threadId: thread.id })).filter((item) => item.role === "user"))
+      .toMatchObject([{ content: "first" }]);
+  });
+
+  it("marks a failed session send as error and closes its opened stream", async () => {
+    const thread = await createThread(harness);
+    const opened: string[] = [];
+    const closed: string[] = [];
+    const originalOpen = harness.ctx.streams.open.bind(harness.ctx.streams);
+    const originalClose = harness.ctx.streams.close.bind(harness.ctx.streams);
+    harness.ctx.streams.open = (channel, cid) => { opened.push(channel); originalOpen(channel, cid); };
+    harness.ctx.streams.close = (channel) => { closed.push(channel); originalClose(channel); };
+    harness.ctx.agents.sessions.sendMessage = async () => { throw new Error("send unavailable"); };
+
+    await expect(harness.performAction("sendMessage", { companyId, threadId: thread.id, message: "Hello" }))
+      .rejects.toThrow("send unavailable");
+    expect(opened).toEqual([`chat:${thread.id}`]);
+    expect(closed).toEqual([`chat:${thread.id}`]);
+    expect((await harness.getData<ChatThread[]>("threads", { companyId })).find((item) => item.id === thread.id)?.status).toBe("error");
+  });
+
+  it("marks a terminal agent error as error, closes the stream, and leaves success idle", async () => {
+    const failed = await createThread(harness);
+    const closed: string[] = [];
+    const originalClose = harness.ctx.streams.close.bind(harness.ctx.streams);
+    harness.ctx.streams.close = (channel) => { closed.push(channel); originalClose(channel); };
+    const failedAction = harness.performAction("sendMessage", { companyId, threadId: failed.id, message: "fail" });
+    const failedSession = await waitForSession(harness, failed.id);
+    harness.simulateSessionEvent(failedSession, { eventType: "error", message: "agent failed" });
+    await failedAction;
+    expect((await harness.getData<ChatThread[]>("threads", { companyId })).find((item) => item.id === failed.id)?.status).toBe("error");
+    expect(closed).toContain(`chat:${failed.id}`);
+
+    const succeeded = await createThread(harness);
+    await completeMessage(harness, succeeded, "ok");
+    expect((await harness.getData<ChatThread[]>("threads", { companyId })).find((item) => item.id === succeeded.id)?.status).toBe("idle");
+  });
+
+  it("marks a timed-out response as error and closes the stream", async () => {
+    const thread = await createThread(harness);
+    const closed: string[] = [];
+    const originalClose = harness.ctx.streams.close.bind(harness.ctx.streams);
+    harness.ctx.streams.close = (channel) => { closed.push(channel); originalClose(channel); };
+    harness.ctx.agents.sessions.sendMessage = async () => ({ runId: "stalled-run" });
+    const originalSetTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = ((callback: TimerHandler, delay?: number, ...args: unknown[]) =>
+      originalSetTimeout(callback, delay === 5 * 60 * 1000 ? 0 : delay, ...args)) as typeof setTimeout;
+    try {
+      await expect(harness.performAction("sendMessage", { companyId, threadId: thread.id, message: "stall" }))
+        .rejects.toThrow("Chat response timed out");
+    } finally {
+      globalThis.setTimeout = originalSetTimeout;
+    }
+    expect((await harness.getData<ChatThread[]>("threads", { companyId })).find((item) => item.id === thread.id)?.status).toBe("error");
+    expect(closed).toContain(`chat:${thread.id}`);
+  });
+
+  it("deduplicates repeated notifications for the same thread and layer", async () => {
     const thread = await createThread(harness, "grill", goalId);
     await completeMessage(harness, thread, "prime response");
     const notifications: unknown[] = [];
@@ -335,10 +485,8 @@ describe("worker Grill-Me integration", () => {
       return { runId: crypto.randomUUID() };
     };
 
-    await Promise.all([
-      harness.performAction("sendMessage", { companyId, threadId: thread.id, message: "again-1" }),
-      harness.performAction("sendMessage", { companyId, threadId: thread.id, message: "again-2" }),
-    ]);
+    await harness.performAction("sendMessage", { companyId, threadId: thread.id, message: "again-1" });
+    await harness.performAction("sendMessage", { companyId, threadId: thread.id, message: "again-2" });
 
     expect(notifications).toHaveLength(1);
     expect(harness.activity.filter((entry) => entry.metadata?.event === "grill.awaiting_human")).toHaveLength(1);

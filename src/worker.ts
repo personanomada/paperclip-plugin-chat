@@ -169,6 +169,16 @@ function awaitingHumanKey(threadId: string, layer: number) {
   return `grill-awaiting-human:${threadId}:${layer}`;
 }
 
+function pendingDeliveryKey(goalId: string) {
+  return `alignment-pending-delivery:${goalId}`;
+}
+
+interface DeliveryState {
+  activityDelivered: boolean;
+  eventDelivered: boolean;
+  threadId?: string;
+}
+
 // ---------------------------------------------------------------------------
 // State helpers
 // ---------------------------------------------------------------------------
@@ -272,17 +282,48 @@ function normalizePluginConfig(raw: Record<string, unknown>): PluginChatConfig {
 async function requireAlignment(ctx: PluginContext, companyId: string, goalId: string, threadId: string): Promise<boolean> {
   return serializeByKey(`alignment:${companyId}:${goalId}`, async () => {
     const existing = await getBriefRecord(ctx, companyId, goalId);
-    if (briefStatus(existing) !== "none") return false;
-    await saveBriefRecord(ctx, companyId, createPendingRecord(goalId));
-    await ctx.activity.log({
-      companyId,
-      message: "Alignment interview pending",
-      entityType: "goal",
-      entityId: goalId,
-      metadata: { event: "alignment.pending", threadId },
-    });
-    await ctx.events.emit("alignment.pending", companyId, { goalId, threadId });
-    return true;
+    const status = briefStatus(existing);
+    if (status !== "none" && status !== "pending") return false;
+    const created = status === "none";
+    if (created) await saveBriefRecord(ctx, companyId, createPendingRecord(goalId));
+    const scope = { scopeKind: "company" as const, scopeId: companyId, stateKey: pendingDeliveryKey(goalId) };
+    const state = ((await ctx.state.get(scope)) as DeliveryState | null) ?? {
+      threadId,
+      activityDelivered: false,
+      eventDelivered: false,
+    };
+    const deliveryThreadId = state.threadId ?? threadId;
+    state.threadId = deliveryThreadId;
+    await ctx.state.set(scope, state);
+    if (!state.activityDelivered) {
+      try {
+        await ctx.activity.log({
+          companyId,
+          message: "Alignment interview pending",
+          entityType: "goal",
+          entityId: goalId,
+          metadata: { event: "alignment.pending", threadId: deliveryThreadId },
+        });
+        state.activityDelivered = true;
+        await ctx.state.set(scope, state);
+      } catch (error) {
+        ctx.logger.warn("Alignment pending activity notification failed", {
+          goalId, threadId: deliveryThreadId, error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    if (!state.eventDelivered) {
+      try {
+        await ctx.events.emit("alignment.pending", companyId, { goalId, threadId: deliveryThreadId });
+        state.eventDelivered = true;
+        await ctx.state.set(scope, state);
+      } catch (error) {
+        ctx.logger.warn("Alignment pending event notification failed", {
+          goalId, threadId: deliveryThreadId, error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    return created;
   });
 }
 
@@ -297,16 +338,39 @@ async function notifyAwaitingHuman(
   const stateKey = awaitingHumanKey(threadId, layer);
   await serializeByKey(`awaiting:${companyId}:${stateKey}`, async () => {
     const scope = { scopeKind: "company" as const, scopeId: companyId, stateKey };
-    if (await ctx.state.get(scope)) return;
-    await ctx.state.set(scope, true);
+    const state = ((await ctx.state.get(scope)) as DeliveryState | null) ?? {
+      activityDelivered: false,
+      eventDelivered: false,
+    };
+    await ctx.state.set(scope, state);
     const payload = { goalId, threadId, layer, questionCount };
-    await ctx.activity.log({
-      companyId,
-      message: `Grill-Me layer ${layer} is awaiting human input`,
-      entityType: "goal", entityId: goalId,
-      metadata: { event: "grill.awaiting_human", threadId, layer, questionCount },
-    });
-    await ctx.events.emit("grill.awaiting_human", companyId, payload);
+    if (!state.activityDelivered) {
+      try {
+        await ctx.activity.log({
+          companyId,
+          message: `Grill-Me layer ${layer} is awaiting human input`,
+          entityType: "goal", entityId: goalId,
+          metadata: { event: "grill.awaiting_human", threadId, layer, questionCount },
+        });
+        state.activityDelivered = true;
+        await ctx.state.set(scope, state);
+      } catch (error) {
+        ctx.logger.warn("Grill-Me activity notification failed", {
+          threadId, goalId, layer, error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    if (!state.eventDelivered) {
+      try {
+        await ctx.events.emit("grill.awaiting_human", companyId, payload);
+        state.eventDelivered = true;
+        await ctx.state.set(scope, state);
+      } catch (error) {
+        ctx.logger.warn("Grill-Me event notification failed", {
+          threadId, goalId, layer, error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
   });
 }
 
@@ -513,38 +577,37 @@ const plugin = definePlugin({
         throw new Error("threadId, message, and companyId required");
       }
 
-      const thread = await getThread(ctx, threadId);
-      if (!thread) throw new Error("Thread not found");
-      if (thread.companyId !== companyId) throw new Error("Thread not found");
+      // This keyed lock serializes admission within one worker process. Keep it
+      // short: atomically reload/check/mark and persist the accepted message,
+      // but never hold it while the agent run is in flight.
+      const thread = await serializeByKey(`send:${companyId}:${threadId}`, async () => {
+        const current = await getThread(ctx, threadId);
+        if (!current || current.companyId !== companyId) throw new Error("Thread not found");
+        if (current.status === "running") throw new Error("Thread is already running");
 
-      // Save user message
-      const msgs = await getMessages(ctx, threadId);
-      const userMsg: ChatMessage = {
-        id: generateId(),
-        threadId,
-        role: "user",
-        content: message,
-        metadata: null,
-        createdAt: new Date().toISOString(),
-      };
-      msgs.push(userMsg);
-      await saveMessages(ctx, threadId, msgs);
+        const msgs = await getMessages(ctx, threadId);
+        msgs.push({
+          id: generateId(), threadId, role: "user", content: message, metadata: null,
+          createdAt: new Date().toISOString(),
+        });
+        await saveMessages(ctx, threadId, msgs);
+        current.status = "running";
+        current.updatedAt = new Date().toISOString();
+        if (current.title === "New Chat") {
+          const shortTitle = message.length > 60
+            ? message.slice(0, 57).replace(/\s+\S*$/, "") + "..."
+            : message;
+          current.title = shortTitle.split("\n")[0] ?? shortTitle;
+        }
+        await saveThread(ctx, current);
+        return current;
+      });
 
-      // Mark thread as running
-      thread.status = "running";
-      thread.updatedAt = new Date().toISOString();
+      const streamChannel = `chat:${threadId}`;
+      let streamOpened = false;
+      let terminalFailed = false;
 
-      // Auto-generate title from first user message
-      if (thread.title === "New Chat") {
-        const shortTitle = message.length > 60
-          ? message.slice(0, 57).replace(/\s+\S*$/, "") + "..."
-          : message;
-        const titleLine = shortTitle.split("\n")[0] ?? shortTitle;
-        thread.title = titleLine;
-        // TODO: emit title_updated via stream
-      }
-      await saveThread(ctx, thread);
-
+      try {
       // Track whether this is the first message in the thread (new session)
       const isNewSession = !thread.sessionId;
 
@@ -581,8 +644,8 @@ const plugin = definePlugin({
       }
 
       // Open SSE stream channel for this thread so the UI gets real-time events
-      const streamChannel = `chat:${threadId}`;
       ctx.streams.open(streamChannel, companyId);
+      streamOpened = true;
 
       // Collect response segments for persistence
       const segments: ChatMessage["metadata"] = { segments: [] };
@@ -686,6 +749,7 @@ const plugin = definePlugin({
             }
             if (event.eventType === "error") {
               parser.flush();
+              terminalFailed = true;
               handleParsedEvent({ type: "error", text: event.message ?? "Unknown error" });
               return;
             }
@@ -750,17 +814,30 @@ const plugin = definePlugin({
       }
 
       // Mark thread idle
-      thread.status = "idle";
+      thread.status = terminalFailed ? "error" : "idle";
       thread.updatedAt = new Date().toISOString();
       await saveThread(ctx, thread);
 
       // Signal stream completion and close the channel
       ctx.streams.emit(streamChannel, { type: "done" });
-      ctx.streams.close(streamChannel);
 
       ctx.logger.info(`Chat message completed`, { threadId, runId });
 
       return { ok: true, runId };
+      } catch (error) {
+        thread.status = "error";
+        thread.updatedAt = new Date().toISOString();
+        await saveThread(ctx, thread);
+        if (streamOpened) {
+          ctx.streams.emit(streamChannel, {
+            type: "error",
+            text: error instanceof Error ? error.message : String(error),
+          });
+        }
+        throw error;
+      } finally {
+        if (streamOpened) ctx.streams.close(streamChannel);
+      }
     });
 
     // ── Action: stop a running response ─────────────────────────────
