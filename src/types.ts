@@ -1,3 +1,6 @@
+import type { GrillPayload } from "./grill-protocol.js";
+import type { CustomSlashCommand } from "./commands.js";
+
 /** A chat thread stored in plugin state */
 export interface ChatThread {
   id: string;
@@ -13,6 +16,8 @@ export interface ChatThread {
   createdBy: string | null;
   createdAt: string;
   updatedAt: string;
+  mode: "chat" | "grill";
+  goalId: string | null;
 }
 
 /** A single chat message */
@@ -28,6 +33,21 @@ export interface ChatMessage {
 /** Structured metadata stored with assistant messages */
 export interface ChatMessageMetadata {
   segments: ChatSegment[];
+  grillPayloads?: GrillPayload[];
+}
+
+export interface GoalOption {
+  id: string;
+  title: string;
+  status: string;
+  description?: string;
+}
+
+export interface PluginChatConfig {
+  planningAgentId: string;
+  planningAgentRole: string;
+  alignmentLabelId: string;
+  customCommands: CustomSlashCommand[];
 }
 
 export type ChatSegment =

@@ -5,7 +5,13 @@ import type {
   ChatMessage,
   ChatStreamEvent,
   ChatAdapterInfo,
+  GoalOption,
+  PluginChatConfig,
 } from "./types.js";
+import { parseGrillPayloads, prependGrillPrompt } from "./grill-protocol.js";
+import { briefStateKey, briefStatus, createPendingRecord, type GoalBriefRecord } from "./grill-state.js";
+import { selectPlanningAgent } from "./agent-selection.js";
+import { resolveCommand, type CustomSlashCommand } from "./commands.js";
 
 const PLUGIN_NAME = "paperclip-chat";
 
@@ -143,6 +149,10 @@ function messagesKey(threadId: string) {
   return `messages:${threadId}`;
 }
 
+function awaitingHumanKey(threadId: string, layer: number) {
+  return `grill-awaiting-human:${threadId}:${layer}`;
+}
+
 // ---------------------------------------------------------------------------
 // State helpers
 // ---------------------------------------------------------------------------
@@ -153,7 +163,13 @@ async function getThread(ctx: PluginContext, threadId: string): Promise<ChatThre
     scopeId: "global",
     stateKey: threadKey(threadId),
   });
-  return (raw as ChatThread) ?? null;
+  if (!raw) return null;
+  const thread = raw as ChatThread;
+  return {
+    ...thread,
+    mode: thread.mode === "grill" ? "grill" : "chat",
+    goalId: thread.mode === "grill" && typeof thread.goalId === "string" ? thread.goalId : null,
+  };
 }
 
 async function saveThread(ctx: PluginContext, thread: ChatThread): Promise<void> {
@@ -196,6 +212,82 @@ async function saveMessages(ctx: PluginContext, threadId: string, msgs: ChatMess
     scopeId: "global",
     stateKey: messagesKey(threadId),
   }, msgs as unknown);
+}
+
+async function getBriefRecord(ctx: PluginContext, companyId: string, goalId: string): Promise<GoalBriefRecord | null> {
+  const raw = await ctx.state.get({ scopeKind: "company", scopeId: companyId, stateKey: briefStateKey(goalId) });
+  return (raw as GoalBriefRecord) ?? null;
+}
+
+async function saveBriefRecord(ctx: PluginContext, companyId: string, record: GoalBriefRecord): Promise<void> {
+  await ctx.state.set({ scopeKind: "company", scopeId: companyId, stateKey: briefStateKey(record.goalId) }, record);
+}
+
+function normalizePluginConfig(raw: Record<string, unknown>): PluginChatConfig {
+  const stringValue = (value: unknown) => typeof value === "string" ? value.trim() : "";
+  const customCommands: CustomSlashCommand[] = [];
+  if (Array.isArray(raw.customCommands)) {
+    for (const candidate of raw.customCommands) {
+      if (typeof candidate !== "object" || candidate === null || Array.isArray(candidate)) continue;
+      const value = candidate as Record<string, unknown>;
+      if (
+        typeof value.name !== "string" || typeof value.description !== "string" ||
+        (value.type !== "prompt" && value.type !== "action") || typeof value.value !== "string"
+      ) continue;
+      const command: CustomSlashCommand = {
+        name: value.name, description: value.description, type: value.type, value: value.value,
+      };
+      try {
+        resolveCommand(command);
+        customCommands.push({ ...command, name: command.name.trim().toLowerCase() });
+      } catch {
+        // Invalid operator configuration is omitted from the UI/runtime surface.
+      }
+    }
+  }
+  return {
+    planningAgentId: stringValue(raw.planningAgentId),
+    planningAgentRole: stringValue(raw.planningAgentRole),
+    alignmentLabelId: stringValue(raw.alignmentLabelId),
+    customCommands,
+  };
+}
+
+async function requireAlignment(ctx: PluginContext, companyId: string, goalId: string, threadId: string): Promise<boolean> {
+  const existing = await getBriefRecord(ctx, companyId, goalId);
+  if (briefStatus(existing) !== "none") return false;
+  await saveBriefRecord(ctx, companyId, createPendingRecord(goalId));
+  await ctx.activity.log({
+    companyId,
+    message: "Alignment interview pending",
+    entityType: "goal",
+    entityId: goalId,
+    metadata: { event: "alignment.pending", threadId },
+  });
+  await ctx.events.emit("alignment.pending", companyId, { goalId, threadId });
+  return true;
+}
+
+async function notifyAwaitingHuman(
+  ctx: PluginContext,
+  companyId: string,
+  goalId: string,
+  threadId: string,
+  layer: number,
+  questionCount: number,
+): Promise<void> {
+  const key = awaitingHumanKey(threadId, layer);
+  const scope = { scopeKind: "company" as const, scopeId: companyId, stateKey: key };
+  if (await ctx.state.get(scope)) return;
+  await ctx.state.set(scope, true);
+  const payload = { goalId, threadId, layer, questionCount };
+  await ctx.activity.log({
+    companyId,
+    message: `Grill-Me layer ${layer} is awaiting human input`,
+    entityType: "goal", entityId: goalId,
+    metadata: { event: "grill.awaiting_human", threadId, layer, questionCount },
+  });
+  await ctx.events.emit("grill.awaiting_human", companyId, payload);
 }
 
 function generateId(): string {
@@ -247,6 +339,27 @@ const plugin = definePlugin({
       return getMessages(ctx, threadId);
     });
 
+    ctx.data.register("goals", async (params: Record<string, unknown>) => {
+      const companyId = typeof params.companyId === "string" ? params.companyId : "";
+      if (!companyId) return [];
+      const goals = await ctx.goals.list({ companyId, limit: 200 });
+      return goals.map((goal): GoalOption => ({
+        id: goal.id,
+        title: goal.title,
+        status: goal.status,
+        ...(goal.description === null ? {} : { description: goal.description }),
+      }));
+    });
+
+    ctx.data.register("pluginConfig", async () => normalizePluginConfig(await ctx.config.get()));
+
+    ctx.data.register("briefStatus", async (params: Record<string, unknown>) => {
+      const companyId = typeof params.companyId === "string" ? params.companyId : "";
+      const goalId = typeof params.goalId === "string" ? params.goalId : "";
+      if (!companyId || !goalId) return null;
+      return getBriefRecord(ctx, companyId, goalId);
+    });
+
     // ── Data: list available adapters ───────────────────────────────
     ctx.data.register("adapters", async (params: Record<string, unknown>) => {
       const companyId = params.companyId as string;
@@ -287,12 +400,21 @@ const plugin = definePlugin({
     });
 
     // ── Action: create thread ───────────────────────────────────────
-    ctx.actions.register("createThread", async (params: Record<string, unknown>) => {
+    ctx.actions.register("createThread", async (params: Record<string, unknown>, actionContext) => {
       const companyId = params.companyId as string;
       const adapterType = (params.adapterType as string) ?? "claude_local";
       const model = (params.model as string) ?? "";
       const title = (params.title as string) ?? "New Chat";
       if (!companyId) throw new Error("companyId is required");
+      const mode = params.mode === "grill" ? "grill" : "chat";
+      const requestedGoalId = typeof params.goalId === "string" ? params.goalId.trim() : "";
+      let goalId: string | null = null;
+      if (mode === "grill") {
+        if (!requestedGoalId) throw new Error("goalId is required for grill threads");
+        const goal = await ctx.goals.get(requestedGoalId, companyId);
+        if (!goal) throw new Error(`Goal not found: ${requestedGoalId}`);
+        goalId = requestedGoalId;
+      }
 
       const thread: ChatThread = {
         id: generateId(),
@@ -302,15 +424,25 @@ const plugin = definePlugin({
         adapterType,
         model,
         status: "idle",
-        createdBy: null,
+        createdBy: actionContext.actor.type === "user"
+          ? actionContext.actor.userId
+          : actionContext.actor.type === "agent"
+            ? actionContext.actor.agentId
+            : null,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
+        mode,
+        goalId,
       };
 
       await saveThread(ctx, thread);
       const ids = await getThreadList(ctx, companyId);
       ids.unshift(thread.id);
       await saveThreadList(ctx, companyId, ids);
+
+      if (mode === "grill" && goalId) {
+        await requireAlignment(ctx, companyId, goalId, thread.id);
+      }
 
       return thread;
     });
@@ -367,6 +499,7 @@ const plugin = definePlugin({
 
       const thread = await getThread(ctx, threadId);
       if (!thread) throw new Error("Thread not found");
+      if (thread.companyId !== companyId) throw new Error("Thread not found");
 
       // Save user message
       const msgs = await getMessages(ctx, threadId);
@@ -402,11 +535,10 @@ const plugin = definePlugin({
       // Create or resume agent session
       let sessionId = thread.sessionId;
       if (!sessionId) {
-        // Look up a chat-suitable agent by adapter type
-        // Prefer agents with role "assistant" (dedicated chat agents) over task-oriented agents
+        // Select a compatible planning agent using configured preferences and fallbacks.
         const agents = await ctx.agents.list({ companyId });
-        const matching = agents.filter((a) => a.adapterType === thread.adapterType);
-        const agent = matching.find((a) => a.name === "Chat Assistant") ?? matching.find((a) => a.role === "general") ?? matching[0];
+        const config = normalizePluginConfig(await ctx.config.get());
+        const agent = selectPlanningAgent(agents, thread.adapterType, config);
         if (!agent) {
           throw new Error(`No agent found with adapter type "${thread.adapterType}". Available: ${agents.map((a) => `${a.name}(${a.adapterType})`).join(", ") || "none"}`);
         }
@@ -420,13 +552,16 @@ const plugin = definePlugin({
 
       // Build agent context for the first message so the copilot knows about
       // available agents and can reference them for handoff.
-      let enrichedMessage = message;
+      const agentMessage = thread.mode === "grill" && thread.goalId
+        ? prependGrillPrompt(message, thread.goalId)
+        : message;
+      let enrichedMessage = agentMessage;
       if (isNewSession) {
         const allAgents = await ctx.agents.list({ companyId });
         const agentContext = allAgents.length > 0
           ? `[Available Agents]\n${allAgents.map(a => `- @${a.name} (Role: ${a.role ?? "general"}, Title: ${a.title ?? "N/A"}, Status: ${a.status ?? "unknown"})`).join("\n")}\n\n`
           : "";
-        enrichedMessage = agentContext + message;
+        enrichedMessage = agentContext + agentMessage;
       }
 
       // Open SSE stream channel for this thread so the UI gets real-time events
@@ -552,6 +687,20 @@ const plugin = definePlugin({
 
       // Stream complete — save assistant message
       if (fullResponse || segments.segments.length > 0) {
+        if (thread.mode === "grill" && thread.goalId) {
+          const payloads = parseGrillPayloads(fullResponse);
+          if (payloads.length > 0) {
+            segments.grillPayloads = payloads;
+            for (const payload of payloads) {
+              if (payload.type === "grill_questions") {
+                await notifyAwaitingHuman(
+                  ctx, companyId, thread.goalId, threadId,
+                  payload.layer, payload.questions.length,
+                );
+              }
+            }
+          }
+        }
         const assistantMsg: ChatMessage = {
           id: generateId(),
           threadId,
