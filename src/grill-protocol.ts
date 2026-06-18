@@ -293,23 +293,41 @@ export function buildGrillAnswers(
 }
 
 export function recommendedAnswers(batch: GrillQuestionBatch): GrillAnswer[] {
-  return batch.questions.map((question) => {
+  return batch.questions.flatMap((question): GrillAnswer[] => {
     if (question.kind === "free_text") {
-      return { id: question.id, answer: question.recommendation };
+      return [{ id: question.id, answer: question.recommendation }];
     }
 
     const options = question.options ?? [];
-    const recommendation = question.recommendation.toLocaleLowerCase();
-    const mentioned = options.filter((option) =>
-      recommendation.includes(option.toLocaleLowerCase()),
-    );
+    const recommendation = question.recommendation;
+    const escapePattern = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const mentions = options.flatMap((option) => {
+      const pattern = new RegExp(`(^|[^\\p{L}\\p{N}_])(${escapePattern(option)})(?=$|[^\\p{L}\\p{N}_])`, "giu");
+      const matches: Array<{ option: string; start: number; end: number }> = [];
+      for (const match of recommendation.matchAll(pattern)) {
+        const prefix = match[1] ?? "";
+        const start = (match.index ?? 0) + prefix.length;
+        const before = recommendation.slice(0, start).toLocaleLowerCase();
+        if (/(?:\b(?:not|no|without|exclude|excluding)\b|\bbut\s+not)\s*(?:[:,;-]\s*)?$/.test(before)) continue;
+        matches.push({ option, start, end: start + option.length });
+      }
+      return matches;
+    });
+    const positive = mentions.filter((mention) => !mentions.some((other) =>
+      other !== mention && other.start <= mention.start && other.end >= mention.end &&
+      (other.end - other.start) > (mention.end - mention.start),
+    ));
 
     if (question.kind === "multi_choice") {
-      return { id: question.id, answer: mentioned.length > 0 ? mentioned : [options[0]!] };
+      const selected = options.filter((option) => positive.some((mention) => mention.option === option));
+      return selected.length > 0 ? [{ id: question.id, answer: selected }] : [];
     }
 
-    const longest = [...mentioned].sort((a, b) => b.length - a.length)[0];
-    return { id: question.id, answer: longest ?? options[0]! };
+    const starts = positive.filter((mention) => recommendation.slice(0, mention.start).trim().length === 0)
+      .sort((left, right) => right.option.length - left.option.length);
+    if (starts[0]) return [{ id: question.id, answer: starts[0].option }];
+    const mentionedOptions = options.filter((option) => positive.some((mention) => mention.option === option));
+    return mentionedOptions.length === 1 ? [{ id: question.id, answer: mentionedOptions[0]! }] : [];
   });
 }
 

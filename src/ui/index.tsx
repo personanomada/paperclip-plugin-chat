@@ -459,12 +459,31 @@ function GoalPicker({ goals, intent, busy, error, onCancel, onSelect }: {
   onCancel: () => void;
   onSelect: (goal: GoalOption) => void;
 }) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const titleId = "grill-goal-picker-title";
+  const descriptionId = "grill-goal-picker-description";
+  useEffect(() => {
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    dialogRef.current?.querySelector<HTMLElement>("button:not([disabled])")?.focus();
+    return () => previous?.focus();
+  }, []);
+  const handleDialogKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === "Escape") { event.preventDefault(); onCancel(); return; }
+    if (event.key !== "Tab") return;
+    const focusable = Array.from(dialogRef.current?.querySelectorAll<HTMLElement>("button:not([disabled])") ?? []);
+    if (focusable.length === 0) { event.preventDefault(); return; }
+    const first = focusable[0]!;
+    const last = focusable[focusable.length - 1]!;
+    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+  };
   return (
-    <div className="absolute inset-x-4 bottom-20 z-50 rounded-xl border border-border bg-card shadow-lg p-3">
-      <div className="flex items-center justify-between mb-2">
+    <div className="fixed inset-0 z-50 bg-black/20 flex items-end sm:items-center justify-center p-4" onMouseDown={onCancel}>
+    <div ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby={titleId} aria-describedby={descriptionId} onKeyDown={handleDialogKeyDown} onMouseDown={(event) => event.stopPropagation()} className="w-full max-w-lg max-h-[calc(100vh-2rem)] overflow-hidden rounded-xl border border-border bg-card shadow-lg p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
         <div>
-          <div className="text-sm font-semibold text-foreground">{intent === "grill" ? "Enable Grill-Me" : "Require alignment"}</div>
-          <div className="text-xs text-muted-foreground">Select a goal</div>
+          <div id={titleId} className="text-sm font-semibold text-foreground">{intent === "grill" ? "Enable Grill-Me" : "Require alignment"}</div>
+          <div id={descriptionId} className="text-xs text-muted-foreground">Select a goal</div>
         </div>
         <button type="button" onClick={onCancel} className="text-xs bg-transparent border-none text-muted-foreground cursor-pointer">Cancel</button>
       </div>
@@ -479,6 +498,7 @@ function GoalPicker({ goals, intent, busy, error, onCancel, onSelect }: {
         ))}
       </div>
     </div>
+    </div>
   );
 }
 
@@ -492,6 +512,7 @@ function GrillQuestionForm({ batch, active, waiting, onSubmit }: {
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
   const disabled = !active || waiting || submitting;
   const setAnswer = (id: string, answer: string | string[]) => setAnswers((current) => ({ ...current, [id]: answer }));
   const assembled = batch.questions.flatMap((question): GrillAnswer[] => {
@@ -502,6 +523,7 @@ function GrillQuestionForm({ batch, active, waiting, onSubmit }: {
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (submittingRef.current) return;
     const validation = validateAnswers(batch, assembled);
     if (!validation.valid) {
       const affected = [...validation.missingIds, ...validation.invalidIds];
@@ -509,13 +531,29 @@ function GrillQuestionForm({ batch, active, waiting, onSubmit }: {
       return;
     }
     setError("");
+    submittingRef.current = true;
     setSubmitting(true);
-    try { await onSubmit(assembled); } finally { setSubmitting(false); }
+    try {
+      await onSubmit(assembled);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not submit answers. Try again.");
+    } finally {
+      submittingRef.current = false;
+      setSubmitting(false);
+    }
+  };
+
+  const acceptRecommendations = () => {
+    const suggested = recommendedAnswers(batch);
+    setAnswers(Object.fromEntries(suggested.map((answer) => [answer.id, answer.answer])));
+    const inferredIds = new Set(suggested.map((answer) => answer.id));
+    const missing = batch.questions.filter((question) => !inferredIds.has(question.id)).map((question) => question.id);
+    setError(missing.length > 0 ? `Could not infer recommendations for: ${missing.join(", ")}` : "");
   };
 
   return (
     <form onSubmit={submit} className="my-3 rounded-xl border border-primary/20 bg-primary/[0.03] p-4 space-y-4">
-      <div className="flex items-start justify-between gap-3">
+      <div className="flex flex-wrap items-start justify-between gap-3">
         <div><div className="text-sm font-semibold">Grill-Me layer {batch.layer}</div><div className="text-xs text-muted-foreground mt-1">{batch.rationale}</div></div>
         <span className="text-[11px] text-muted-foreground whitespace-nowrap">{batch.layers_remaining_estimate} estimated remaining</span>
       </div>
@@ -538,8 +576,8 @@ function GrillQuestionForm({ batch, active, waiting, onSubmit }: {
       ))}
       {error && <div className="text-xs text-[#ef4444]">{error}</div>}
       {waiting || !active ? <div className="text-xs font-medium text-muted-foreground">{waiting ? "Waiting for the next layer..." : "This question batch is read-only."}</div> : (
-        <div className="flex gap-2">
-          <button type="button" onClick={() => { const suggested = recommendedAnswers(batch); setAnswers(Object.fromEntries(suggested.map((answer) => [answer.id, answer.answer]))); setError(""); }} className="rounded-md border border-border bg-transparent px-3 py-2 text-xs text-foreground cursor-pointer">Accept all recommendations</button>
+        <div className="flex flex-wrap gap-2">
+          <button type="button" disabled={submitting} onClick={acceptRecommendations} className="rounded-md border border-border bg-transparent px-3 py-2 text-xs text-foreground cursor-pointer disabled:opacity-50">Accept all recommendations</button>
           <button type="submit" disabled={submitting} className="rounded-md border-0 bg-primary px-3 py-2 text-xs text-white cursor-pointer disabled:opacity-50">{submitting ? "Submitting..." : "Submit answers"}</button>
         </div>
       )}
@@ -1175,12 +1213,14 @@ export function ChatPage(_props: PluginPageProps) {
   const runCommand = useCallback(async (command: CustomSlashCommand, goalId?: string) => {
     setPageError("");
     let threadId = selectedThreadId;
-    if (command.type === "action" && command.value === "grill" && !threadId) {
-      const thread = await createThread({ companyId, adapterType: selectedAdapter, model: selectedModel }) as ChatThread;
-      threadId = thread.id;
-      setSelectedThreadId(threadId);
-    }
     try {
+      if (command.type === "action" && command.value === "grill" && !threadId) {
+        if (!goalId) throw new Error("A goal is required for Grill-Me");
+        const thread = await createThread({ companyId, adapterType: selectedAdapter, model: selectedModel, mode: "grill", goalId, title: "Grill-Me" }) as ChatThread;
+        setSelectedThreadId(thread.id);
+        refreshThreads();
+        return;
+      }
       const result = await executeCustomCommand({ name: command.name, ...(goalId ? { goalId } : {}), ...(threadId ? { threadId } : {}), companyId }) as { kind?: string; prompt?: string } | ChatThread;
       if (command.type === "prompt") {
         const prompt = "prompt" in result && typeof result.prompt === "string" ? result.prompt : command.value;
@@ -1226,8 +1266,8 @@ export function ChatPage(_props: PluginPageProps) {
       if (command.type === "action") {
         const goalId = parsed?.[2]?.trim();
         if (!goalId) {
+          setPageError("");
           setGoalPicker({ intent: command.value === "grill" ? "grill" : "require_alignment", commandName: command.name });
-          setPageError(`/${command.name} requires a goal ID`);
           return;
         }
         await runCommand(command, goalId);

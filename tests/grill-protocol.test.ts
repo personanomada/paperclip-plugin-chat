@@ -67,13 +67,13 @@ describe("Grill-Me protocol", () => {
 
     expect(recommendedAnswers(batch)).toEqual([
       { id: "release", answer: "Commit to ship" },
-      { id: "scope", answer: ["Web", "API", "Mobile"] },
+      { id: "scope", answer: ["Web", "API"] },
       { id: "reason", answer: "Reduce operational risk." },
     ]);
     expect(batch).toEqual(snapshot);
   });
 
-  it("uses deterministic choice fallbacks when recommendations mention no option", () => {
+  it("leaves choice answers empty when recommendations mention no option", () => {
     const batch: GrillQuestionBatch = {
       type: "grill_questions", layer: 1, rationale: "Fallbacks", layers_remaining_estimate: 0,
       questions: [
@@ -81,10 +81,34 @@ describe("Grill-Me protocol", () => {
         { id: "many", question: "Many?", recommendation: "Decide later", kind: "multi_choice", options: ["First", "Second"] },
       ],
     };
-    expect(recommendedAnswers(batch)).toEqual([
-      { id: "one", answer: "Alpha" },
-      { id: "many", answer: ["First"] },
-    ]);
+    expect(recommendedAnswers(batch)).toEqual([]);
+  });
+
+  it("matches option phrases on boundaries and rejects ambiguous single choices", () => {
+    const batch: GrillQuestionBatch = {
+      type: "grill_questions", layer: 1, rationale: "Boundaries", layers_remaining_estimate: 0,
+      questions: [
+        { id: "short", question: "Short?", recommendation: "Nobody should forgo review", kind: "single_choice", options: ["No", "Go"] },
+        { id: "ambiguous", question: "Ambiguous?", recommendation: "Use web and API", kind: "single_choice", options: ["Web", "API"] },
+      ],
+    };
+    expect(recommendedAnswers(batch)).toEqual([]);
+  });
+
+  it("prefers a single option that starts the recommendation", () => {
+    const batch: GrillQuestionBatch = {
+      type: "grill_questions", layer: 1, rationale: "Start", layers_remaining_estimate: 0,
+      questions: [{ id: "start", question: "Start?", recommendation: "Ship now, but consider waiting later", kind: "single_choice", options: ["Wait", "Ship"] }],
+    };
+    expect(recommendedAnswers(batch)).toEqual([{ id: "start", answer: "Ship" }]);
+  });
+
+  it("selects positive multi-choice mentions and excludes negated options", () => {
+    const batch: GrillQuestionBatch = {
+      type: "grill_questions", layer: 1, rationale: "Scope", layers_remaining_estimate: 0,
+      questions: [{ id: "scope", question: "Scope?", recommendation: "Include API and web, but not mobile and without CLI", kind: "multi_choice", options: ["Web", "API", "Mobile", "CLI"] }],
+    };
+    expect(recommendedAnswers(batch)).toEqual([{ id: "scope", answer: ["Web", "API"] }]);
   });
 
   it("validates one complete answer per unique question", () => {
