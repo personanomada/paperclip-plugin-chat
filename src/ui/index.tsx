@@ -1,6 +1,6 @@
 import type { PluginPageProps } from "@paperclipai/plugin-sdk/ui";
 import { usePluginData, usePluginAction, useHostContext, usePluginStream } from "@paperclipai/plugin-sdk/ui";
-import { useState, useEffect, useRef, useCallback, useMemo } from "react";
+import { useState, useEffect, useRef, useCallback, useMemo, useId } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type {
@@ -460,8 +460,9 @@ function GoalPicker({ goals, intent, busy, error, onCancel, onSelect }: {
   onSelect: (goal: GoalOption) => void;
 }) {
   const dialogRef = useRef<HTMLDivElement>(null);
-  const titleId = "grill-goal-picker-title";
-  const descriptionId = "grill-goal-picker-description";
+  const dialogId = useId();
+  const titleId = `${dialogId}-title`;
+  const descriptionId = `${dialogId}-description`;
   useEffect(() => {
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     dialogRef.current?.querySelector<HTMLElement>("button:not([disabled])")?.focus();
@@ -487,9 +488,9 @@ function GoalPicker({ goals, intent, busy, error, onCancel, onSelect }: {
         </div>
         <button type="button" onClick={onCancel} className="text-xs bg-transparent border-none text-muted-foreground cursor-pointer">Cancel</button>
       </div>
-      {error && <div className="mb-2 text-xs text-[#ef4444]">{error}</div>}
+      {error && <div role="alert" className="mb-2 text-xs text-[#ef4444]">{error}</div>}
       <div className="chat-scroll max-h-52 overflow-auto space-y-1">
-        {goals.length === 0 && <div className="py-3 text-xs text-muted-foreground">No goals available.</div>}
+        {goals.length === 0 && <div role="status" aria-live="polite" className="py-3 text-xs text-muted-foreground">No goals available.</div>}
         {goals.map((goal) => (
           <button key={goal.id} type="button" disabled={busy} onClick={() => onSelect(goal)} className="w-full rounded-lg border border-border bg-transparent px-3 py-2 text-left cursor-pointer disabled:opacity-50 hover:bg-accent">
             <div className="text-sm text-foreground font-medium">{goal.title}</div>
@@ -513,6 +514,7 @@ function GrillQuestionForm({ batch, active, waiting, onSubmit }: {
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const submittingRef = useRef(false);
+  const formId = useId();
   const disabled = !active || waiting || submitting;
   const setAnswer = (id: string, answer: string | string[]) => setAnswers((current) => ({ ...current, [id]: answer }));
   const assembled = batch.questions.flatMap((question): GrillAnswer[] => {
@@ -545,7 +547,7 @@ function GrillQuestionForm({ batch, active, waiting, onSubmit }: {
 
   const acceptRecommendations = () => {
     const suggested = recommendedAnswers(batch);
-    setAnswers(Object.fromEntries(suggested.map((answer) => [answer.id, answer.answer])));
+    setAnswers((current) => ({ ...current, ...Object.fromEntries(suggested.map((answer) => [answer.id, answer.answer])) }));
     const inferredIds = new Set(suggested.map((answer) => answer.id));
     const missing = batch.questions.filter((question) => !inferredIds.has(question.id)).map((question) => question.id);
     setError(missing.length > 0 ? `Could not infer recommendations for: ${missing.join(", ")}` : "");
@@ -557,12 +559,16 @@ function GrillQuestionForm({ batch, active, waiting, onSubmit }: {
         <div><div className="text-sm font-semibold">Grill-Me layer {batch.layer}</div><div className="text-xs text-muted-foreground mt-1">{batch.rationale}</div></div>
         <span className="text-[11px] text-muted-foreground whitespace-nowrap">{batch.layers_remaining_estimate} estimated remaining</span>
       </div>
-      {batch.questions.map((question, index) => (
+      {batch.questions.map((question, index) => {
+        const fieldId = `${formId}-grill-${batch.layer}-${question.id.replace(/[^A-Za-z0-9_-]/g, "-")}-${index}`;
+        const questionLabelId = `${fieldId}-label`;
+        const noteId = `${fieldId}-note`;
+        return (
         <fieldset key={question.id} disabled={disabled} className="border-0 p-0 m-0 space-y-2">
-          <legend className="text-sm font-medium text-foreground">{index + 1}. {question.question}</legend>
+          <legend id={questionLabelId} className="text-sm font-medium text-foreground">{index + 1}. {question.question}</legend>
           <div className="rounded-md bg-accent px-3 py-2 text-xs text-muted-foreground"><span className="font-semibold text-foreground">Recommendation:</span> {question.recommendation}</div>
           {question.kind === "free_text" ? (
-            <textarea value={typeof answers[question.id] === "string" ? answers[question.id] as string : ""} onChange={(e) => setAnswer(question.id, e.target.value)} rows={3} className="w-full box-border rounded-md border border-border bg-background px-3 py-2 text-sm text-foreground" />
+            <textarea aria-labelledby={questionLabelId} value={typeof answers[question.id] === "string" ? answers[question.id] as string : ""} onChange={(e) => setAnswer(question.id, e.target.value)} rows={3} className="w-full box-border rounded-md border border-border bg-background px-3 py-2 text-sm text-foreground" />
           ) : question.kind === "single_choice" ? (
             <div className="space-y-1">{question.options?.map((option) => <label key={option} className="flex items-center gap-2 text-sm"><input type="radio" name={`${batch.layer}-${question.id}`} checked={answers[question.id] === option} onChange={() => setAnswer(question.id, option)} />{option}</label>)}</div>
           ) : (
@@ -571,11 +577,12 @@ function GrillQuestionForm({ batch, active, waiting, onSubmit }: {
               return <label key={option} className="flex items-center gap-2 text-sm"><input type="checkbox" checked={selected.includes(option)} onChange={(e) => setAnswer(question.id, e.target.checked ? [...selected, option] : selected.filter((value) => value !== option))} />{option}</label>;
             })}</div>
           )}
-          <input value={notes[question.id] ?? ""} onChange={(e) => setNotes((current) => ({ ...current, [question.id]: e.target.value }))} placeholder="Optional note" className="w-full box-border rounded-md border border-border bg-background px-3 py-1.5 text-xs text-foreground" />
+          <label htmlFor={noteId} className="sr-only">Optional note for {question.question}</label>
+          <input id={noteId} value={notes[question.id] ?? ""} onChange={(e) => setNotes((current) => ({ ...current, [question.id]: e.target.value }))} placeholder="Optional note" className="w-full box-border rounded-md border border-border bg-background px-3 py-1.5 text-xs text-foreground" />
         </fieldset>
-      ))}
-      {error && <div className="text-xs text-[#ef4444]">{error}</div>}
-      {waiting || !active ? <div className="text-xs font-medium text-muted-foreground">{waiting ? "Waiting for the next layer..." : "This question batch is read-only."}</div> : (
+      );})}
+      {error && <div role="alert" className="text-xs text-[#ef4444]">{error}</div>}
+      {waiting || !active ? <div aria-live="polite" className="text-xs font-medium text-muted-foreground">{waiting ? "Waiting for the next layer..." : "This question batch is read-only."}</div> : (
         <div className="flex flex-wrap gap-2">
           <button type="button" disabled={submitting} onClick={acceptRecommendations} className="rounded-md border border-border bg-transparent px-3 py-2 text-xs text-foreground cursor-pointer disabled:opacity-50">Accept all recommendations</button>
           <button type="submit" disabled={submitting} className="rounded-md border-0 bg-primary px-3 py-2 text-xs text-white cursor-pointer disabled:opacity-50">{submitting ? "Submitting..." : "Submit answers"}</button>

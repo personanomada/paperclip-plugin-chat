@@ -67,7 +67,6 @@ describe("Grill-Me protocol", () => {
 
     expect(recommendedAnswers(batch)).toEqual([
       { id: "release", answer: "Commit to ship" },
-      { id: "scope", answer: ["Web", "API"] },
       { id: "reason", answer: "Reduce operational risk." },
     ]);
     expect(batch).toEqual(snapshot);
@@ -103,12 +102,39 @@ describe("Grill-Me protocol", () => {
     expect(recommendedAnswers(batch)).toEqual([{ id: "start", answer: "Ship" }]);
   });
 
-  it("selects positive multi-choice mentions and excludes negated options", () => {
+  it("fails closed for multi-choice recommendations containing negation", () => {
     const batch: GrillQuestionBatch = {
       type: "grill_questions", layer: 1, rationale: "Scope", layers_remaining_estimate: 0,
       questions: [{ id: "scope", question: "Scope?", recommendation: "Include API and web, but not mobile and without CLI", kind: "multi_choice", options: ["Web", "API", "Mobile", "CLI"] }],
     };
-    expect(recommendedAnswers(batch)).toEqual([{ id: "scope", answer: ["Web", "API"] }]);
+    expect(recommendedAnswers(batch)).toEqual([]);
+  });
+
+  it.each([
+    "not", "no", "never", "without", "avoid", "exclude", "excluding", "omit", "omitting",
+    "leave out", "do not", "don't", "cannot", "can't", "is not recommended",
+  ])("fails closed for choice recommendations containing the cue %s", (cue) => {
+    const batch: GrillQuestionBatch = {
+      type: "grill_questions", layer: 1, rationale: "Safety", layers_remaining_estimate: 0,
+      questions: [{ id: "safe", question: "Safe?", recommendation: `Ship, ${cue} wait`, kind: "single_choice", options: ["Ship", "Wait"] }],
+    };
+    expect(recommendedAnswers(batch)).toEqual([]);
+  });
+
+  it("does not treat cue substrings inside positive words as negation", () => {
+    const batch: GrillQuestionBatch = {
+      type: "grill_questions", layer: 1, rationale: "Positive", layers_remaining_estimate: 0,
+      questions: [{ id: "positive", question: "Positive?", recommendation: "Go with canonical, notable, unavoidable behavior", kind: "single_choice", options: ["Go", "Stop"] }],
+    };
+    expect(recommendedAnswers(batch)).toEqual([{ id: "positive", answer: "Go" }]);
+  });
+
+  it("keeps negative free-text recommendations exact", () => {
+    const batch: GrillQuestionBatch = {
+      type: "grill_questions", layer: 1, rationale: "Text", layers_remaining_estimate: 0,
+      questions: [{ id: "text", question: "Text?", recommendation: "Do not ship without review.", kind: "free_text" }],
+    };
+    expect(recommendedAnswers(batch)).toEqual([{ id: "text", answer: "Do not ship without review." }]);
   });
 
   it("validates one complete answer per unique question", () => {

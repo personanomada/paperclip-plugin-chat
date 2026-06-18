@@ -300,6 +300,8 @@ export function recommendedAnswers(batch: GrillQuestionBatch): GrillAnswer[] {
 
     const options = question.options ?? [];
     const recommendation = question.recommendation;
+    const exclusionCue = /(?:\b(?:not|no|never|without|avoid|exclude|excluding|omit|omitting|cannot)\b|\bleave\s+out\b|\bdo\s+not\b|\bdon['’]t\b|\bcan['’]t\b|\bis\s+not\s+recommended\b)/iu;
+    if (exclusionCue.test(recommendation)) return [];
     const escapePattern = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const mentions = options.flatMap((option) => {
       const pattern = new RegExp(`(^|[^\\p{L}\\p{N}_])(${escapePattern(option)})(?=$|[^\\p{L}\\p{N}_])`, "giu");
@@ -307,8 +309,6 @@ export function recommendedAnswers(batch: GrillQuestionBatch): GrillAnswer[] {
       for (const match of recommendation.matchAll(pattern)) {
         const prefix = match[1] ?? "";
         const start = (match.index ?? 0) + prefix.length;
-        const before = recommendation.slice(0, start).toLocaleLowerCase();
-        if (/(?:\b(?:not|no|without|exclude|excluding)\b|\bbut\s+not)\s*(?:[:,;-]\s*)?$/.test(before)) continue;
         matches.push({ option, start, end: start + option.length });
       }
       return matches;
