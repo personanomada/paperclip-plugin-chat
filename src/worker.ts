@@ -13,7 +13,7 @@ import { briefStateKey, briefStatus, createLockedRecord, createPendingRecord, ty
 import { upsertLockedBriefSection } from "./brief.js";
 import manifest from "./manifest.js";
 import { selectPlanningAgent } from "./agent-selection.js";
-import { normalizeCommandName, resolveCommand, type CustomSlashCommand } from "./commands.js";
+import { mergeCommands, normalizeCommandName, resolveCommand, type CustomSlashCommand } from "./commands.js";
 
 const PLUGIN_NAME = "paperclip-chat";
 const keyedSerialTails = new Map<string, Promise<void>>();
@@ -37,6 +37,10 @@ function isNonBlankString(value: unknown): value is string {
 
 function activeRunKey(companyId: string, threadId: string) {
   return `${companyId}:${threadId}`;
+}
+
+function threadMutationKey(companyId: string, threadId: string) {
+  return `thread-mutation:${companyId}:${threadId}`;
 }
 
 function createRunControl(): ActiveRunControl {
@@ -484,6 +488,9 @@ async function requireAlignment(
       ...(state.source ? { source: state.source } : {}),
       ...(state.issueId ? { issueId: state.issueId } : {}),
     };
+    // The SDK offers no idempotency key or transaction spanning an external
+    // notification and its checkpoint. If checkpointing fails after delivery,
+    // retry intentionally provides at-least-once semantics rather than losing it.
     if (!state.activityDelivered) {
       try {
         await ctx.activity.log({
@@ -519,7 +526,7 @@ async function requireAlignment(
 }
 
 async function enableGrill(ctx: PluginContext, companyId: string, threadId: string, goalId: string): Promise<ChatThread> {
-  return serializeByKey(`enable-grill:${companyId}:${threadId}`, async () => {
+  return serializeByKey(threadMutationKey(companyId, threadId), async () => {
     const thread = await getThread(ctx, threadId);
     if (!thread || thread.companyId !== companyId) throw new Error(`Thread not found: ${threadId}`);
     const goal = await ctx.goals.get(goalId, companyId);
@@ -528,6 +535,7 @@ async function enableGrill(ctx: PluginContext, companyId: string, threadId: stri
       await requireAlignment(ctx, companyId, goalId, { threadId });
       return thread;
     }
+    if (thread.status === "running") throw new Error("Cannot change Grill-Me mode or goal while the thread is running");
     if ((await getMessages(ctx, threadId)).length > 0) {
       throw new Error("Cannot change Grill-Me mode or goal after a thread has messages");
     }
@@ -683,7 +691,7 @@ const plugin = definePlugin({
       if (!isNonBlankString(params.name)) throw new Error("Command name is required");
       const name = normalizeCommandName(params.name);
       const config = normalizePluginConfig(await ctx.config.get());
-      const command = config.customCommands.find((candidate) => candidate.name === name);
+      const command = mergeCommands([], config.customCommands).find((candidate) => candidate.name === name);
       if (!command) throw new Error(`Custom command not found: ${name}`);
       const resolved = resolveCommand(command);
       if (resolved.kind === "prompt") return resolved;
@@ -818,11 +826,10 @@ const plugin = definePlugin({
 
     // ── Action: create thread ───────────────────────────────────────
     ctx.actions.register("createThread", async (params: Record<string, unknown>, actionContext) => {
-      const companyId = params.companyId as string;
+      const companyId = trustedCompanyId(params, actionContext.companyId);
       const adapterType = (params.adapterType as string) ?? "claude_local";
       const model = (params.model as string) ?? "";
       const title = (params.title as string) ?? "New Chat";
-      if (!companyId) throw new Error("companyId is required");
       const mode = params.mode === "grill" ? "grill" : "chat";
       const requestedGoalId = typeof params.goalId === "string" ? params.goalId.trim() : "";
       let goalId: string | null = null;
@@ -914,7 +921,7 @@ const plugin = definePlugin({
       // short: atomically reload/check/mark and persist the accepted message,
       // but never hold it while the agent run is in flight.
       const runKey = activeRunKey(companyId, threadId);
-      const admitted = await serializeByKey(`send:${companyId}:${threadId}`, async () => {
+      const admitted = await serializeByKey(threadMutationKey(companyId, threadId), async () => {
         const current = await getThread(ctx, threadId);
         if (!current || current.companyId !== companyId) throw new Error("Thread not found");
         if (current.status === "running") throw new Error("Thread is already running");
@@ -1233,7 +1240,7 @@ const plugin = definePlugin({
       const companyId = params.companyId as string;
       if (!threadId || !companyId) throw new Error("threadId and companyId required");
 
-      const admitted = await serializeByKey(`send:${companyId}:${threadId}`, async () => {
+      const admitted = await serializeByKey(threadMutationKey(companyId, threadId), async () => {
         const thread = await getThread(ctx, threadId);
         if (!thread || thread.companyId !== companyId) return null;
         const control = activeRuns.get(activeRunKey(companyId, threadId)) ?? null;

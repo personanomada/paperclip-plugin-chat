@@ -89,7 +89,7 @@ function actionScope(company = companyId) {
 async function createThread(harness: TestHarness, mode: "chat" | "grill" = "chat", boundGoalId?: string) {
   return harness.performAction<ChatThread>("createThread", {
     companyId, adapterType: "claude_local", mode, goalId: boundGoalId,
-  });
+  }, actionScope());
 }
 
 function grillQuestions(layer = 1) {
@@ -150,6 +150,15 @@ describe("worker Grill-Me integration", () => {
     await expect(createThread(harness, "grill", " ")).rejects.toThrow(/goalId/i);
     await expect(createThread(harness, "grill", "missing")).rejects.toThrow(/goal/i);
     await expect(createThread(harness, "grill", goalId)).resolves.toMatchObject({ mode: "grill", goalId });
+  });
+
+  it("requires trusted createThread company scope and rejects spoofing", async () => {
+    await expect(harness.performAction("createThread", { adapterType: "claude_local" }, {
+      actor: { type: "system" },
+    })).rejects.toThrow(/companyId/i);
+    await expect(harness.performAction("createThread", { companyId: "spoofed" }, {
+      actor: { type: "system", companyId },
+    })).rejects.toThrow(/match/i);
   });
 
   it("marks alignment pending once without downgrading locked state", async () => {
@@ -1000,6 +1009,61 @@ describe("alignment triggers and custom command actions", () => {
     expect(harness.getState({ scopeKind: "company", scopeId: companyId, stateKey: briefStateKey(goalId) })).toEqual(locked);
   });
 
+  it("serializes enableGrill with message admission without holding the lock for the agent run", async () => {
+    const thread = await createThread(harness);
+    const originalSet = harness.ctx.state.set.bind(harness.ctx.state);
+    let releaseEnableSave!: () => void;
+    const enableSaveGate = new Promise<void>((resolve) => { releaseEnableSave = resolve; });
+    let enableSaveStarted!: () => void;
+    const enableSaveWasStarted = new Promise<void>((resolve) => { enableSaveStarted = resolve; });
+    let runningSaved!: () => void;
+    const runningWasSaved = new Promise<void>((resolve) => { runningSaved = resolve; });
+    let interceptedEnable = false;
+    harness.ctx.state.set = async (input, value) => {
+      if (input.stateKey === `thread:${thread.id}`) {
+        const candidate = value as ChatThread;
+        if (!interceptedEnable && candidate.mode === "grill" && candidate.status === "idle") {
+          interceptedEnable = true;
+          enableSaveStarted();
+          await enableSaveGate;
+        }
+        await originalSet(input, value);
+        if (candidate.status === "running") runningSaved();
+        return;
+      }
+      return originalSet(input, value);
+    };
+    const originalCreate = harness.ctx.agents.sessions.create.bind(harness.ctx.agents.sessions);
+    let releaseSessionCreate!: () => void;
+    const sessionCreateGate = new Promise<void>((resolve) => { releaseSessionCreate = resolve; });
+    harness.ctx.agents.sessions.create = async (...args) => {
+      await sessionCreateGate;
+      return originalCreate(...args);
+    };
+
+    const enabling = harness.performAction("enableGrill", { threadId: thread.id, goalId }, actionScope());
+    await enableSaveWasStarted;
+    const sending = harness.performAction("sendMessage", { companyId, threadId: thread.id, message: "race" });
+    await Promise.race([runningWasSaved, new Promise((resolve) => setTimeout(resolve, 10))]);
+    releaseEnableSave();
+    await enabling;
+    await runningWasSaved;
+
+    expect((await harness.getData<ChatThread[]>("threads", { companyId })).find((item) => item.id === thread.id))
+      .toMatchObject({ mode: "grill", goalId, status: "running" });
+    expect(await harness.getData<ChatMessage[]>("messages", { threadId: thread.id }))
+      .toMatchObject([{ role: "user", content: "race" }]);
+    await expect(Promise.race([
+      harness.performAction("enableGrill", { threadId: thread.id, goalId }, actionScope()),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("thread mutation lock leaked into agent run")), 100)),
+    ])).resolves.toMatchObject({ mode: "grill", goalId, status: "running" });
+
+    releaseSessionCreate();
+    const sessionId = await waitForSession(harness, thread.id);
+    harness.simulateSessionEvent(sessionId, { eventType: "done" });
+    await sending;
+  });
+
   it("rejects enableGrill spoofing, missing goals, and cross-company threads", async () => {
     const thread = await createThread(harness);
     await expect(harness.performAction("enableGrill", { companyId: "spoofed", threadId: thread.id, goalId }, {
@@ -1029,6 +1093,15 @@ describe("alignment triggers and custom command actions", () => {
     await expect(harness.performAction("executeCustomCommand", { name: "danger", threadId: thread.id }, actionScope()))
       .rejects.toThrow(/not found/i);
     expect((await harness.getData<ChatThread[]>("threads", { companyId })).some((item) => item.id === thread.id)).toBe(true);
+  });
+
+  it("resolves duplicate normalized custom command names with last-wins semantics", async () => {
+    harness.setConfig({ customCommands: [
+      { name: "Deploy", description: "Old", type: "action", value: "require_alignment" },
+      { name: " deploy ", description: "New", type: "prompt", value: "Use the new command" },
+    ] });
+    await expect(harness.performAction("executeCustomCommand", { name: "DEPLOY" }, actionScope()))
+      .resolves.toEqual({ kind: "prompt", prompt: "Use the new command" });
   });
 
   it("rejects invalid, missing, underspecified, and spoofed custom commands", async () => {
