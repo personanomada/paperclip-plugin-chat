@@ -5,7 +5,10 @@ import {
   buildGrillAnswers,
   parseGrillPayloads,
   prependGrillPrompt,
+  recommendedAnswers,
+  validateAnswers,
   validateGrillBrief,
+  type GrillQuestionBatch,
 } from "../src/grill-protocol.js";
 
 function fenced(payload: unknown): string {
@@ -46,6 +49,66 @@ const brief = {
 };
 
 describe("Grill-Me protocol", () => {
+  it("builds recommended answers for every question kind without mutating input", () => {
+    const batch: GrillQuestionBatch = {
+      type: "grill_questions",
+      layer: 2,
+      rationale: "Choose defaults.",
+      questions: [
+        { id: "release", question: "Release?", recommendation: "Commit to ship, given roadmap", kind: "single_choice", options: ["Wait", "Ship", "Commit to ship"] },
+        { id: "scope", question: "Scope?", recommendation: "Include API and web, but not mobile", kind: "multi_choice", options: ["Web", "API", "Mobile"] },
+        { id: "reason", question: "Why?", recommendation: "Reduce operational risk.", kind: "free_text" },
+      ],
+      layers_remaining_estimate: 1,
+    };
+    const snapshot = structuredClone(batch);
+
+    expect(recommendedAnswers(batch)).toEqual([
+      { id: "release", answer: "Commit to ship" },
+      { id: "scope", answer: ["Web", "API", "Mobile"] },
+      { id: "reason", answer: "Reduce operational risk." },
+    ]);
+    expect(batch).toEqual(snapshot);
+  });
+
+  it("uses deterministic choice fallbacks when recommendations mention no option", () => {
+    const batch: GrillQuestionBatch = {
+      type: "grill_questions", layer: 1, rationale: "Fallbacks", layers_remaining_estimate: 0,
+      questions: [
+        { id: "one", question: "One?", recommendation: "Decide later", kind: "single_choice", options: ["Alpha", "Beta"] },
+        { id: "many", question: "Many?", recommendation: "Decide later", kind: "multi_choice", options: ["First", "Second"] },
+      ],
+    };
+    expect(recommendedAnswers(batch)).toEqual([
+      { id: "one", answer: "Alpha" },
+      { id: "many", answer: ["First"] },
+    ]);
+  });
+
+  it("validates one complete answer per unique question", () => {
+    const batch = questionBatch as GrillQuestionBatch;
+    expect(validateAnswers(batch, [{ id: "release", answer: "Staged rollout", note: " Safer " }])).toEqual({ valid: true, missingIds: [], invalidIds: [] });
+    expect(validateAnswers(batch, [])).toEqual({ valid: false, missingIds: ["release"], invalidIds: [] });
+  });
+
+  it("rejects unknown, duplicate, malformed, and out-of-options answers", () => {
+    const batch: GrillQuestionBatch = {
+      type: "grill_questions", layer: 1, rationale: "Validate", layers_remaining_estimate: 0,
+      questions: [
+        { id: "single", question: "Single?", recommendation: "A", kind: "single_choice", options: ["A", "B"] },
+        { id: "multi", question: "Multi?", recommendation: "A", kind: "multi_choice", options: ["A", "B"] },
+        { id: "text", question: "Text?", recommendation: "Words", kind: "free_text" },
+      ],
+    };
+    expect(validateAnswers(batch, [
+      { id: "single", answer: "C" },
+      { id: "multi", answer: ["A", "A"] },
+      { id: "text", answer: "   ", note: 42 as unknown as string },
+      { id: "single", answer: "A" },
+      { id: "unknown", answer: "A" },
+    ])).toEqual({ valid: false, missingIds: [], invalidIds: ["single", "multi", "text", "unknown"] });
+  });
+
   it("strictly validates GrillBrief values outside fenced parsing", () => {
     expect(validateGrillBrief(brief)).toEqual(brief);
     expect(validateGrillBrief({ ...brief, why: " " })).toBeNull();

@@ -31,6 +31,12 @@ export interface GrillAnswers {
   answers: GrillAnswer[];
 }
 
+export interface GrillAnswerValidation {
+  valid: boolean;
+  missingIds: string[];
+  invalidIds: string[];
+}
+
 export interface GrillBriefDecision {
   question: string;
   decision: string;
@@ -242,6 +248,76 @@ export function buildGrillAnswers(
   answers: GrillAnswer[],
 ): GrillAnswers {
   return { type: "grill_answers", layer, answers };
+}
+
+export function recommendedAnswers(batch: GrillQuestionBatch): GrillAnswer[] {
+  return batch.questions.map((question) => {
+    if (question.kind === "free_text") {
+      return { id: question.id, answer: question.recommendation };
+    }
+
+    const options = question.options ?? [];
+    const recommendation = question.recommendation.toLocaleLowerCase();
+    const mentioned = options.filter((option) =>
+      recommendation.includes(option.toLocaleLowerCase()),
+    );
+
+    if (question.kind === "multi_choice") {
+      return { id: question.id, answer: mentioned.length > 0 ? mentioned : [options[0]!] };
+    }
+
+    const longest = [...mentioned].sort((a, b) => b.length - a.length)[0];
+    return { id: question.id, answer: longest ?? options[0]! };
+  });
+}
+
+export function validateAnswers(
+  batch: GrillQuestionBatch,
+  answers: GrillAnswer[],
+): GrillAnswerValidation {
+  const questions = new Map(batch.questions.map((question) => [question.id, question]));
+  const counts = new Map<string, number>();
+  const invalid = new Set<string>();
+
+  for (const answer of answers) {
+    counts.set(answer.id, (counts.get(answer.id) ?? 0) + 1);
+    const question = questions.get(answer.id);
+    if (!question || (answer.note !== undefined && typeof answer.note !== "string")) {
+      invalid.add(answer.id);
+      continue;
+    }
+
+    if (question.kind === "free_text") {
+      if (typeof answer.answer !== "string" || answer.answer.trim().length === 0) invalid.add(answer.id);
+      continue;
+    }
+
+    const options = question.options ?? [];
+    if (question.kind === "single_choice") {
+      if (typeof answer.answer !== "string" || answer.answer.trim().length === 0 || !options.includes(answer.answer)) {
+        invalid.add(answer.id);
+      }
+      continue;
+    }
+
+    if (
+      !Array.isArray(answer.answer) ||
+      answer.answer.length === 0 ||
+      new Set(answer.answer).size !== answer.answer.length ||
+      answer.answer.some((value) => typeof value !== "string" || !options.includes(value))
+    ) {
+      invalid.add(answer.id);
+    }
+  }
+
+  for (const [id, count] of counts) {
+    if (count > 1) invalid.add(id);
+  }
+  const missingIds = batch.questions
+    .filter((question) => !counts.has(question.id))
+    .map((question) => question.id);
+  const invalidIds = [...invalid];
+  return { valid: missingIds.length === 0 && invalidIds.length === 0, missingIds, invalidIds };
 }
 
 export function prependGrillPrompt(message: string, goalId: string): string {

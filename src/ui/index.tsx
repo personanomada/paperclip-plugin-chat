@@ -9,7 +9,14 @@ import type {
   ChatSegment,
   ChatAdapterInfo,
   ChatStreamEvent,
+  GoalOption,
+  PluginChatConfig,
 } from "../types.js";
+import type { CustomSlashCommand } from "../commands.js";
+import { mergeCommands } from "../commands.js";
+import type { GoalBriefRecord } from "../grill-state.js";
+import type { GrillAnswer, GrillBrief, GrillPayload, GrillQuestionBatch } from "../grill-protocol.js";
+import { buildGrillAnswers, recommendedAnswers, validateAnswers } from "../grill-protocol.js";
 
 // ---------------------------------------------------------------------------
 // SVG Icons — match core chat UI icons
@@ -441,10 +448,153 @@ function formatTime(isoStr: string): string {
 // MessageRow — renders a single persisted message
 // ---------------------------------------------------------------------------
 
-function MessageRow({ msg }: { msg: ChatMessage }) {
+type GoalPickerIntent = "grill" | "require_alignment";
+type BriefLockResult = GoalBriefRecord & { notificationPending?: boolean };
+
+function GoalPicker({ goals, intent, busy, error, onCancel, onSelect }: {
+  goals: GoalOption[];
+  intent: GoalPickerIntent;
+  busy: boolean;
+  error: string;
+  onCancel: () => void;
+  onSelect: (goal: GoalOption) => void;
+}) {
+  return (
+    <div className="absolute inset-x-4 bottom-20 z-50 rounded-xl border border-border bg-card shadow-lg p-3">
+      <div className="flex items-center justify-between mb-2">
+        <div>
+          <div className="text-sm font-semibold text-foreground">{intent === "grill" ? "Enable Grill-Me" : "Require alignment"}</div>
+          <div className="text-xs text-muted-foreground">Select a goal</div>
+        </div>
+        <button type="button" onClick={onCancel} className="text-xs bg-transparent border-none text-muted-foreground cursor-pointer">Cancel</button>
+      </div>
+      {error && <div className="mb-2 text-xs text-[#ef4444]">{error}</div>}
+      <div className="chat-scroll max-h-52 overflow-auto space-y-1">
+        {goals.length === 0 && <div className="py-3 text-xs text-muted-foreground">No goals available.</div>}
+        {goals.map((goal) => (
+          <button key={goal.id} type="button" disabled={busy} onClick={() => onSelect(goal)} className="w-full rounded-lg border border-border bg-transparent px-3 py-2 text-left cursor-pointer disabled:opacity-50 hover:bg-accent">
+            <div className="text-sm text-foreground font-medium">{goal.title}</div>
+            <div className="text-[11px] text-muted-foreground mt-0.5">{goal.status}</div>
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function GrillQuestionForm({ batch, active, waiting, onSubmit }: {
+  batch: GrillQuestionBatch;
+  active: boolean;
+  waiting: boolean;
+  onSubmit: (answers: GrillAnswer[]) => Promise<void>;
+}) {
+  const [answers, setAnswers] = useState<Record<string, string | string[]>>({});
+  const [notes, setNotes] = useState<Record<string, string>>({});
+  const [error, setError] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const disabled = !active || waiting || submitting;
+  const setAnswer = (id: string, answer: string | string[]) => setAnswers((current) => ({ ...current, [id]: answer }));
+  const assembled = batch.questions.flatMap((question): GrillAnswer[] => {
+    if (!(question.id in answers)) return [];
+    const note = notes[question.id];
+    return [{ id: question.id, answer: answers[question.id]!, ...(note === undefined ? {} : { note }) }];
+  });
+
+  const submit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const validation = validateAnswers(batch, assembled);
+    if (!validation.valid) {
+      const affected = [...validation.missingIds, ...validation.invalidIds];
+      setError(`Complete every question with a valid answer${affected.length ? `: ${affected.join(", ")}` : "."}`);
+      return;
+    }
+    setError("");
+    setSubmitting(true);
+    try { await onSubmit(assembled); } finally { setSubmitting(false); }
+  };
+
+  return (
+    <form onSubmit={submit} className="my-3 rounded-xl border border-primary/20 bg-primary/[0.03] p-4 space-y-4">
+      <div className="flex items-start justify-between gap-3">
+        <div><div className="text-sm font-semibold">Grill-Me layer {batch.layer}</div><div className="text-xs text-muted-foreground mt-1">{batch.rationale}</div></div>
+        <span className="text-[11px] text-muted-foreground whitespace-nowrap">{batch.layers_remaining_estimate} estimated remaining</span>
+      </div>
+      {batch.questions.map((question, index) => (
+        <fieldset key={question.id} disabled={disabled} className="border-0 p-0 m-0 space-y-2">
+          <legend className="text-sm font-medium text-foreground">{index + 1}. {question.question}</legend>
+          <div className="rounded-md bg-accent px-3 py-2 text-xs text-muted-foreground"><span className="font-semibold text-foreground">Recommendation:</span> {question.recommendation}</div>
+          {question.kind === "free_text" ? (
+            <textarea value={typeof answers[question.id] === "string" ? answers[question.id] as string : ""} onChange={(e) => setAnswer(question.id, e.target.value)} rows={3} className="w-full box-border rounded-md border border-border bg-background px-3 py-2 text-sm text-foreground" />
+          ) : question.kind === "single_choice" ? (
+            <div className="space-y-1">{question.options?.map((option) => <label key={option} className="flex items-center gap-2 text-sm"><input type="radio" name={`${batch.layer}-${question.id}`} checked={answers[question.id] === option} onChange={() => setAnswer(question.id, option)} />{option}</label>)}</div>
+          ) : (
+            <div className="space-y-1">{question.options?.map((option) => {
+              const selected = Array.isArray(answers[question.id]) ? answers[question.id] as string[] : [];
+              return <label key={option} className="flex items-center gap-2 text-sm"><input type="checkbox" checked={selected.includes(option)} onChange={(e) => setAnswer(question.id, e.target.checked ? [...selected, option] : selected.filter((value) => value !== option))} />{option}</label>;
+            })}</div>
+          )}
+          <input value={notes[question.id] ?? ""} onChange={(e) => setNotes((current) => ({ ...current, [question.id]: e.target.value }))} placeholder="Optional note" className="w-full box-border rounded-md border border-border bg-background px-3 py-1.5 text-xs text-foreground" />
+        </fieldset>
+      ))}
+      {error && <div className="text-xs text-[#ef4444]">{error}</div>}
+      {waiting || !active ? <div className="text-xs font-medium text-muted-foreground">{waiting ? "Waiting for the next layer..." : "This question batch is read-only."}</div> : (
+        <div className="flex gap-2">
+          <button type="button" onClick={() => { const suggested = recommendedAnswers(batch); setAnswers(Object.fromEntries(suggested.map((answer) => [answer.id, answer.answer]))); setError(""); }} className="rounded-md border border-border bg-transparent px-3 py-2 text-xs text-foreground cursor-pointer">Accept all recommendations</button>
+          <button type="submit" disabled={submitting} className="rounded-md border-0 bg-primary px-3 py-2 text-xs text-white cursor-pointer disabled:opacity-50">{submitting ? "Submitting..." : "Submit answers"}</button>
+        </div>
+      )}
+    </form>
+  );
+}
+
+function GrillBriefCard({ brief, boundGoalId, status, notificationPending, onLock }: {
+  brief: GrillBrief;
+  boundGoalId: string | null;
+  status: GoalBriefRecord | null | undefined;
+  notificationPending: boolean;
+  onLock: (brief: GrillBrief) => Promise<void>;
+}) {
+  const [confirming, setConfirming] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const mismatch = !boundGoalId || brief.goal_id !== boundGoalId;
+  const locked = !mismatch && status?.status === "locked";
+  const lock = async () => { setBusy(true); setError(""); try { await onLock(brief); setConfirming(false); } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); } finally { setBusy(false); } };
+  const list = (title: string, values: string[]) => values.length > 0 && <div><div className="text-xs font-semibold mt-3">{title}</div><ul className="mt-1 mb-0 pl-5 text-sm">{values.map((value, index) => <li key={index}>{value}</li>)}</ul></div>;
+  return (
+    <section className="my-3 rounded-xl border border-border bg-card p-4">
+      <div className="flex items-center justify-between"><h3 className="text-sm font-semibold m-0">Grill-Me brief</h3><span className={`text-[11px] font-medium ${locked ? "text-[#22c55e]" : "text-[#f59e0b]"}`}>{locked ? "Locked" : "Pending review"}</span></div>
+      {mismatch && <div className="mt-2 rounded-md bg-[rgba(239,68,68,0.08)] px-3 py-2 text-xs text-[#ef4444]">This brief belongs to a different goal and cannot be locked here.</div>}
+      <div className="mt-3"><div className="text-xs font-semibold">Why</div><div className="text-sm mt-1">{brief.why}</div></div>
+      <div className="mt-3"><div className="text-xs font-semibold">What</div><div className="text-sm mt-1">{brief.what}</div></div>
+      {list("Constraints", brief.constraints)}
+      {brief.decisions.length > 0 && <div><div className="text-xs font-semibold mt-3">Decisions</div><div className="space-y-2 mt-1">{brief.decisions.map((decision, index) => <div key={index} className="rounded-md bg-accent px-3 py-2"><div className="text-sm font-medium">{decision.question}</div><div className="text-sm">{decision.decision}</div><div className="text-xs text-muted-foreground mt-1">{decision.rationale}</div></div>)}</div></div>}
+      {list("Open questions", brief.open_questions)}{list("Out of scope", brief.out_of_scope)}
+      {error && <div className="text-xs text-[#ef4444] mt-3">{error}</div>}
+      {locked ? <div className="text-xs text-muted-foreground mt-3">Locked by {status.lockedBy ?? "unknown"}{status.lockedAt ? ` on ${new Date(status.lockedAt).toLocaleString()}` : ""}</div> : !mismatch && <button type="button" disabled={busy} onClick={() => confirming ? lock() : setConfirming(true)} className="mt-3 rounded-md border-0 bg-primary px-3 py-2 text-xs text-white cursor-pointer disabled:opacity-50">{busy ? "Locking..." : confirming ? "Confirm lock brief" : "Lock brief"}</button>}
+      {locked && notificationPending && <div className="mt-3 flex items-center gap-2"><span className="text-xs text-[#f59e0b]">Notification pending</span><button type="button" disabled={busy} onClick={lock} className="rounded-md border border-border bg-transparent px-2 py-1 text-xs cursor-pointer">Retry notification</button></div>}
+    </section>
+  );
+}
+
+function stripStructuredJson(text: string): string {
+  return text.replace(/```json\s*[\s\S]*?"type"\s*:\s*"grill_(?:questions|brief)"[\s\S]*?```/g, "").trim();
+}
+
+function MessageRow({ msg, activeBatchKey, submittedBatchKeys, boundGoalId, briefStatus, notificationPending, onSubmitAnswers, onLockBrief }: {
+  msg: ChatMessage;
+  activeBatchKey: string | null;
+  submittedBatchKeys: Set<string>;
+  boundGoalId: string | null;
+  briefStatus: GoalBriefRecord | null | undefined;
+  notificationPending: boolean;
+  onSubmitAnswers: (batch: GrillQuestionBatch, key: string, answers: GrillAnswer[]) => Promise<void>;
+  onLockBrief: (brief: GrillBrief) => Promise<void>;
+}) {
   const isUser = msg.role === "user";
   const storedSegments = msg.metadata?.segments;
   const hasSegments = storedSegments && storedSegments.length > 0;
+  const payloads = msg.metadata?.grillPayloads ?? [];
 
   return (
     <div className="chat-msg-enter flex gap-3 py-4">
@@ -468,7 +618,7 @@ function MessageRow({ msg }: { msg: ChatMessage }) {
               if (group.type === "text") {
                 return (
                   <div key={i} className="chat-markdown">
-                    <Markdown remarkPlugins={[remarkGfm]} components={mdComponents}>{linkifyIssues(group.content)}</Markdown>
+                    <Markdown remarkPlugins={[remarkGfm]} components={mdComponents}>{linkifyIssues(stripStructuredJson(group.content))}</Markdown>
                   </div>
                 );
               }
@@ -487,9 +637,15 @@ function MessageRow({ msg }: { msg: ChatMessage }) {
             })
           ) : (
             <div className="chat-markdown">
-              <Markdown remarkPlugins={[remarkGfm]} components={mdComponents}>{linkifyIssues(msg.content)}</Markdown>
+              <Markdown remarkPlugins={[remarkGfm]} components={mdComponents}>{linkifyIssues(stripStructuredJson(msg.content))}</Markdown>
             </div>
           )}
+          {payloads.map((payload: GrillPayload, index) => {
+            const key = `${msg.id}:${index}`;
+            return payload.type === "grill_questions"
+              ? <GrillQuestionForm key={key} batch={payload} active={key === activeBatchKey} waiting={submittedBatchKeys.has(key)} onSubmit={(answers) => onSubmitAnswers(payload, key, answers)} />
+              : <GrillBriefCard key={key} brief={payload} boundGoalId={boundGoalId} status={briefStatus} notificationPending={notificationPending} onLock={onLockBrief} />;
+          })}
         </div>
       </div>
     </div>
@@ -585,23 +741,19 @@ function StreamingMessage({
 // Slash commands
 // ---------------------------------------------------------------------------
 
-interface SlashCommand {
-  name: string;
-  description: string;
-  prompt: string;
-}
-
-const BUILTIN_COMMANDS: SlashCommand[] = [
-  { name: "tasks", description: "List all active tasks", prompt: "Show me all active tasks (todo, in_progress, blocked) in my workspace. Include status, priority, and assignee for each." },
-  { name: "dashboard", description: "Show workspace dashboard", prompt: "Show me the company dashboard — health summary, agent status, task counts, and spend." },
-  { name: "agents", description: "List all agents and their status", prompt: "List all agents in my workspace with their current status, role, and budget usage." },
-  { name: "create", description: "Create a new task", prompt: "Help me create a new task. Ask me for the title, description, priority, and assignee." },
-  { name: "projects", description: "List all projects", prompt: "Show me all projects in my workspace with their status and any associated workspaces." },
-  { name: "costs", description: "Show cost breakdown", prompt: "Show me the cost summary for my workspace — total spend, breakdown by agent, and by project." },
-  { name: "activity", description: "Show recent activity", prompt: "Show me the recent activity log for my workspace." },
-  { name: "blocked", description: "Show blocked tasks", prompt: "Show me all blocked tasks and what's blocking them. Include comments explaining the blockers." },
-  { name: "plan", description: "Plan and break down work", prompt: "Help me plan work. I'll describe what I need done and you'll help break it into tasks, assign them, and set priorities." },
-  { name: "handoff", description: "Hand off work to an agent", prompt: "I want to hand off work to an agent. Which agent should I assign this to, and what's the task? List available agents so I can pick one." },
+const BUILTIN_COMMANDS: CustomSlashCommand[] = [
+  { name: "tasks", description: "List all active tasks", type: "prompt", value: "Show me all active tasks (todo, in_progress, blocked) in my workspace. Include status, priority, and assignee for each." },
+  { name: "dashboard", description: "Show workspace dashboard", type: "prompt", value: "Show me the company dashboard, including health summary, agent status, task counts, and spend." },
+  { name: "agents", description: "List all agents and their status", type: "prompt", value: "List all agents in my workspace with their current status, role, and budget usage." },
+  { name: "create", description: "Create a new task", type: "prompt", value: "Help me create a new task. Ask me for the title, description, priority, and assignee." },
+  { name: "projects", description: "List all projects", type: "prompt", value: "Show me all projects in my workspace with their status and any associated workspaces." },
+  { name: "costs", description: "Show cost breakdown", type: "prompt", value: "Show me the cost summary for my workspace, including total spend, breakdown by agent, and by project." },
+  { name: "activity", description: "Show recent activity", type: "prompt", value: "Show me the recent activity log for my workspace." },
+  { name: "blocked", description: "Show blocked tasks", type: "prompt", value: "Show me all blocked tasks and what's blocking them. Include comments explaining the blockers." },
+  { name: "plan", description: "Plan and break down work", type: "prompt", value: "Help me plan work. I'll describe what I need done and you'll help break it into tasks, assign them, and set priorities." },
+  { name: "handoff", description: "Hand off work to an agent", type: "prompt", value: "I want to hand off work to an agent. Which agent should I assign this to, and what's the task? List available agents so I can pick one." },
+  { name: "grill", description: "Enable Grill-Me for a goal", type: "action", value: "grill" },
+  { name: "require-alignment", description: "Require alignment for a goal", type: "action", value: "require_alignment" },
 ];
 
 // ---------------------------------------------------------------------------
@@ -667,6 +819,8 @@ function ChatInput({
   currentModels,
   selectedModel,
   setSelectedModel,
+  onEnableGrill,
+  onRequireAlignment,
 }: {
   input: string;
   setInput: (v: string) => void;
@@ -679,10 +833,10 @@ function ChatInput({
   textareaRef: React.RefObject<HTMLTextAreaElement>;
   adjustTextareaHeight: () => void;
   showSlashMenu: boolean;
-  filteredCommands: SlashCommand[];
+  filteredCommands: CustomSlashCommand[];
   slashMenuIndex: number;
   setSlashMenuIndex: (i: number) => void;
-  selectCommand: (cmd: SlashCommand) => void;
+  selectCommand: (cmd: CustomSlashCommand) => void;
   availableAdapters: ChatAdapterInfo[];
   selectedAdapter: string;
   setSelectedAdapter: (v: string) => void;
@@ -690,6 +844,8 @@ function ChatInput({
   currentModels: { id: string; label: string }[];
   selectedModel: string;
   setSelectedModel: (v: string) => void;
+  onEnableGrill: () => void;
+  onRequireAlignment: () => void;
 }) {
   return (
     <div className="relative">
@@ -757,6 +913,8 @@ function ChatInput({
 
       {/* Adapter / model selector row */}
       <div className="flex items-center gap-1 mt-1.5 text-[11px] text-muted-foreground px-1">
+        <button type="button" onClick={onEnableGrill} className={`rounded border px-2 py-0.5 cursor-pointer ${selectedThread?.mode === "grill" ? "border-primary bg-primary/10 text-primary" : "border-border bg-transparent text-muted-foreground"}`}>Grill-Me</button>
+        <button type="button" onClick={onRequireAlignment} className="rounded border border-border bg-transparent px-2 py-0.5 text-muted-foreground cursor-pointer">Require alignment</button>
         {availableAdapters.length > 0 && (
           <span className={selectedThread ? "cursor-default opacity-50" : "cursor-pointer opacity-70"}>
             {availableAdapters.length > 1 && !selectedThread ? (
@@ -823,6 +981,11 @@ export function ChatPage(_props: PluginPageProps) {
   const [slashMenuIndex, setSlashMenuIndex] = useState(0);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [goalPicker, setGoalPicker] = useState<{ intent: GoalPickerIntent; commandName?: string } | null>(null);
+  const [goalPickerBusy, setGoalPickerBusy] = useState(false);
+  const [pageError, setPageError] = useState("");
+  const [submittedBatchKeys, setSubmittedBatchKeys] = useState<Set<string>>(new Set());
+  const [briefOverride, setBriefOverride] = useState<BriefLockResult | null>(null);
 
   const adjustTextareaHeight = useCallback(() => {
     const ta = textareaRef.current;
@@ -849,11 +1012,20 @@ export function ChatPage(_props: PluginPageProps) {
     threadId: selectedThreadId,
   });
   const { data: adapters } = usePluginData<ChatAdapterInfo[]>("adapters", { companyId });
+  const { data: goals } = usePluginData<GoalOption[]>("goals", { companyId });
+  const { data: pluginConfig } = usePluginData<PluginChatConfig>("pluginConfig", { companyId });
+  const selectedThread = threads?.find((t) => t.id === selectedThreadId) ?? null;
+  const boundGoalId = selectedThread?.goalId ?? "";
+  const { data: storedBriefStatus, refresh: refreshBriefStatus } = usePluginData<GoalBriefRecord | null>("briefStatus", { companyId, goalId: boundGoalId });
   const createThread = usePluginAction("createThread");
   const deleteThread = usePluginAction("deleteThread");
   const sendMessage = usePluginAction("sendMessage");
   const stopThread = usePluginAction("stopThread");
   const updateThreadTitle = usePluginAction("updateThreadTitle");
+  const enableGrill = usePluginAction("enableGrill");
+  const requireAlignment = usePluginAction("requireAlignment");
+  const lockBrief = usePluginAction("lockBrief");
+  const executeCustomCommand = usePluginAction("executeCustomCommand");
 
   // SSE stream
   const streamChannel = selectedThreadId ? `chat:${selectedThreadId}` : "";
@@ -866,14 +1038,47 @@ export function ChatPage(_props: PluginPageProps) {
   const availableAdapters = adapters?.filter((a) => a.available) ?? [];
   const currentAdapter = availableAdapters.find((a) => a.type === selectedAdapter) ?? availableAdapters[0];
   const currentModels = currentAdapter?.models ?? [];
-  const selectedThread = threads?.find((t) => t.id === selectedThreadId) ?? null;
   const isStreaming = selectedThread?.status === "running" || sending;
+  const commands = useMemo(() => mergeCommands(BUILTIN_COMMANDS, pluginConfig?.customCommands ?? []), [pluginConfig]);
+  const boundGoal = goals?.find((goal) => goal.id === selectedThread?.goalId) ?? null;
+  const effectiveBriefStatus = briefOverride?.goalId === boundGoalId ? briefOverride : storedBriefStatus;
+
+  const activeBatchKey = useMemo(() => {
+    let latest: string | null = null;
+    for (const message of messages ?? []) {
+      if (message.role === "assistant" && latest !== null) latest = null;
+      message.metadata?.grillPayloads?.forEach((payload, index) => {
+        if (payload.type === "grill_questions") latest = `${message.id}:${index}`;
+        if (payload.type === "grill_brief") latest = null;
+      });
+    }
+    return latest;
+  }, [messages]);
+  const displayedSubmittedBatchKeys = useMemo(() => {
+    const result = new Set(submittedBatchKeys);
+    const batches: Array<{ key: string; layer: number }> = [];
+    for (const message of messages ?? []) {
+      message.metadata?.grillPayloads?.forEach((payload, index) => {
+        if (payload.type === "grill_questions") batches.push({ key: `${message.id}:${index}`, layer: payload.layer });
+      });
+      if (message.role !== "user") continue;
+      try {
+        const value = JSON.parse(message.content) as { type?: string; layer?: number };
+        if (value.type === "grill_answers") {
+          const match = [...batches].reverse().find((batch) => batch.layer === value.layer);
+          if (match) result.add(match.key);
+        }
+      } catch { /* Ordinary user prose is not a protocol answer. */ }
+    }
+    return result;
+  }, [messages, submittedBatchKeys]);
 
   // Slash command detection
-  const slashMatch = input.match(/^\/(\w*)$/);
-  const slashQuery = slashMatch ? slashMatch[1].toLowerCase() : null;
+  const slashMatch = input.match(/^\/(\w[\w-]*)(?:\s+(.*))?$/);
+  const slashPrefixMatch = input.match(/^\/(\w[\w-]*)?$/);
+  const slashQuery = slashPrefixMatch ? (slashPrefixMatch[1] ?? "").toLowerCase() : null;
   const filteredCommands = slashQuery !== null
-    ? BUILTIN_COMMANDS.filter((c) => c.name.startsWith(slashQuery))
+    ? commands.filter((c) => c.name.startsWith(slashQuery))
     : [];
   const showSlashMenu = slashQuery !== null && filteredCommands.length > 0 && !isStreaming;
 
@@ -936,6 +1141,9 @@ export function ChatPage(_props: PluginPageProps) {
     setStreamingThinking("");
     setStreamingError("");
     lastProcessedCount.current = 0;
+    setBriefOverride(null);
+    setSubmittedBatchKeys(new Set());
+    setPageError("");
   }, [selectedThreadId]);
 
   // Reset slash menu
@@ -944,6 +1152,60 @@ export function ChatPage(_props: PluginPageProps) {
   }, [slashQuery]);
 
   // ── Handlers ────────────────────────────────────────────────────
+
+  const reportError = useCallback((label: string, cause: unknown) => {
+    const message = cause instanceof Error ? cause.message : String(cause);
+    const full = `${label}: ${message}`;
+    setPageError(full);
+    console.error(full, cause);
+  }, []);
+
+  const sendPrompt = useCallback(async (prompt: string) => {
+    let threadId = selectedThreadId;
+    if (!threadId) {
+      const thread = await createThread({ companyId, adapterType: selectedAdapter, model: selectedModel }) as ChatThread;
+      threadId = thread.id;
+      setSelectedThreadId(threadId);
+    }
+    setSending(true);
+    setStreamingText(""); setStreamingThinking(""); setStreamingError("");
+    lastProcessedCount.current = 0;
+    setTimeout(() => { refreshMessages(); refreshThreads(); }, 300);
+    try {
+      await sendMessage({ threadId, message: prompt, companyId });
+    } catch (cause) {
+      reportError("Send failed", cause);
+      throw cause;
+    } finally {
+      setSending(false); refreshMessages(); refreshThreads();
+    }
+  }, [selectedThreadId, createThread, companyId, selectedAdapter, selectedModel, refreshMessages, refreshThreads, sendMessage, reportError]);
+
+  const runCommand = useCallback(async (command: CustomSlashCommand, goalId?: string) => {
+    setPageError("");
+    let threadId = selectedThreadId;
+    if (command.type === "action" && command.value === "grill" && !threadId) {
+      const thread = await createThread({ companyId, adapterType: selectedAdapter, model: selectedModel }) as ChatThread;
+      threadId = thread.id;
+      setSelectedThreadId(threadId);
+    }
+    try {
+      const result = await executeCustomCommand({ name: command.name, ...(goalId ? { goalId } : {}), ...(threadId ? { threadId } : {}), companyId }) as { kind?: string; prompt?: string } | ChatThread;
+      if (command.type === "prompt") {
+        const prompt = "prompt" in result && typeof result.prompt === "string" ? result.prompt : command.value;
+        await sendPrompt(prompt);
+      }
+    } catch (cause) {
+      const isBuiltIn = BUILTIN_COMMANDS.some((candidate) => candidate.name === command.name && candidate.type === command.type && candidate.value === command.value);
+      const notFound = cause instanceof Error && /not found/i.test(cause.message);
+      if (!isBuiltIn || !notFound) throw cause;
+      if (command.type === "prompt") await sendPrompt(command.value);
+      else if (command.value === "require_alignment" && goalId) await requireAlignment({ goalId, companyId });
+      else if (command.value === "grill" && goalId && threadId) await enableGrill({ threadId, goalId, companyId });
+      else throw new Error(command.value === "grill" ? "A goal and thread are required for Grill-Me" : "A goal is required for alignment");
+    }
+    refreshThreads(); refreshMessages(); refreshBriefStatus();
+  }, [selectedThreadId, createThread, companyId, selectedAdapter, selectedModel, executeCustomCommand, sendPrompt, requireAlignment, enableGrill, refreshThreads, refreshMessages, refreshBriefStatus]);
 
   const handleNewThread = useCallback(async () => {
     const thread = await createThread({
@@ -965,43 +1227,26 @@ export function ChatPage(_props: PluginPageProps) {
   const handleSend = useCallback(async () => {
     const trimmed = input.trim();
     if (!trimmed || sending) return;
-
-    let threadId = selectedThreadId;
-
-    if (!threadId) {
-      const thread = await createThread({
-        companyId,
-        adapterType: selectedAdapter,
-        model: selectedModel,
-      }) as ChatThread;
-      threadId = thread.id;
-      setSelectedThreadId(threadId);
-    }
-
-    setSending(true);
     setInput("");
-    setStreamingText("");
-    setStreamingThinking("");
-    setStreamingError("");
-    lastProcessedCount.current = 0;
-
-    // Refresh early so the user message appears while the agent is working
-    setTimeout(() => { refreshMessages(); refreshThreads(); }, 300);
-
+    const parsed = trimmed.match(/^\/(\w[\w-]*)(?:\s+(.*))?$/);
+    const command = parsed ? commands.find((candidate) => candidate.name === parsed[1]!.toLowerCase()) : undefined;
     try {
-      await sendMessage({
-        threadId,
-        message: trimmed,
-        companyId,
-      });
-    } catch (err) {
-      console.error("Send failed:", err);
-    } finally {
-      setSending(false);
-      refreshMessages();
-      refreshThreads();
+      if (!command) { await sendPrompt(trimmed); return; }
+      if (command.type === "action") {
+        const goalId = parsed?.[2]?.trim();
+        if (!goalId) {
+          setGoalPicker({ intent: command.value === "grill" ? "grill" : "require_alignment", commandName: command.name });
+          setPageError(`/${command.name} requires a goal ID`);
+          return;
+        }
+        await runCommand(command, goalId);
+      } else {
+        await runCommand(command);
+      }
+    } catch (cause) {
+      reportError(`Command /${command?.name ?? "unknown"} failed`, cause);
     }
-  }, [input, sending, selectedThreadId, companyId, selectedAdapter, selectedModel, createThread, sendMessage, refreshMessages, refreshThreads]);
+  }, [input, sending, commands, sendPrompt, runCommand, reportError]);
 
   const handleStop = useCallback(async () => {
     if (!selectedThreadId) return;
@@ -1012,34 +1257,18 @@ export function ChatPage(_props: PluginPageProps) {
     setStreamingError("");
   }, [selectedThreadId, companyId, stopThread, refreshThreads]);
 
-  const selectCommand = useCallback(async (cmd: SlashCommand) => {
+  const selectCommand = useCallback(async (cmd: CustomSlashCommand) => {
     setInput("");
-    let threadId = selectedThreadId;
-    if (!threadId) {
-      const thread = await createThread({
-        companyId,
-        adapterType: selectedAdapter,
-        model: selectedModel,
-      }) as ChatThread;
-      threadId = thread.id;
-      setSelectedThreadId(threadId);
-    }
-    setSending(true);
-    setStreamingText("");
-    setStreamingThinking("");
-    setStreamingError("");
-    lastProcessedCount.current = 0;
-    setTimeout(() => { refreshMessages(); refreshThreads(); }, 300);
     try {
-      await sendMessage({ threadId, message: cmd.prompt, companyId });
-    } catch (err) {
-      console.error("Send failed:", err);
-    } finally {
-      setSending(false);
-      refreshMessages();
-      refreshThreads();
+      if (cmd.type === "action") {
+        setGoalPicker({ intent: cmd.value === "grill" ? "grill" : "require_alignment", commandName: cmd.name });
+      } else {
+        await runCommand(cmd);
+      }
+    } catch (cause) {
+      reportError(`Command /${cmd.name} failed`, cause);
     }
-  }, [selectedThreadId, companyId, selectedAdapter, selectedModel, createThread, sendMessage, refreshMessages, refreshThreads]);
+  }, [runCommand, reportError]);
 
   const handleQuickAction = useCallback(async (prompt: string) => {
     const thread = await createThread({
@@ -1064,6 +1293,45 @@ export function ChatPage(_props: PluginPageProps) {
       refreshThreads();
     }
   }, [companyId, selectedAdapter, selectedModel, createThread, sendMessage, refreshMessages, refreshThreads]);
+
+  const handleGoalSelect = useCallback(async (goal: GoalOption) => {
+    if (!goalPicker) return;
+    setGoalPickerBusy(true); setPageError("");
+    try {
+      if (goalPicker.commandName) {
+        const command = commands.find((candidate) => candidate.name === goalPicker.commandName);
+        if (!command) throw new Error(`Command not found: ${goalPicker.commandName}`);
+        await runCommand(command, goal.id);
+      } else if (goalPicker.intent === "require_alignment") {
+        await requireAlignment({ goalId: goal.id, companyId });
+        refreshBriefStatus();
+      } else if (!selectedThreadId) {
+        const thread = await createThread({ companyId, adapterType: selectedAdapter, model: selectedModel, mode: "grill", goalId: goal.id, title: `Grill-Me: ${goal.title}` }) as ChatThread;
+        setSelectedThreadId(thread.id);
+      } else {
+        await enableGrill({ threadId: selectedThreadId, goalId: goal.id, companyId });
+      }
+      setGoalPicker(null); refreshThreads(); refreshMessages();
+    } catch (cause) {
+      reportError(goalPicker.intent === "grill" ? "Could not enable Grill-Me" : "Could not require alignment", cause);
+    } finally { setGoalPickerBusy(false); }
+  }, [goalPicker, commands, runCommand, requireAlignment, companyId, refreshBriefStatus, selectedThreadId, createThread, selectedAdapter, selectedModel, enableGrill, refreshThreads, refreshMessages, reportError]);
+
+  const handleSubmitAnswers = useCallback(async (batch: GrillQuestionBatch, key: string, answers: GrillAnswer[]) => {
+    const validation = validateAnswers(batch, answers);
+    if (!validation.valid) throw new Error("Answers are incomplete or invalid");
+    const payload = JSON.stringify(buildGrillAnswers(batch.layer, answers), null, 2);
+    await sendPrompt(payload);
+    setSubmittedBatchKeys((current) => new Set(current).add(key));
+  }, [sendPrompt]);
+
+  const handleLockBrief = useCallback(async (brief: GrillBrief) => {
+    if (!selectedThread?.goalId) throw new Error("A bound goal is required to lock this brief");
+    if (brief.goal_id !== selectedThread.goalId) throw new Error("Brief goal does not match the bound thread goal");
+    const result = await lockBrief({ goalId: selectedThread.goalId, brief, companyId }) as BriefLockResult;
+    setBriefOverride(result);
+    await refreshBriefStatus();
+  }, [selectedThread, lockBrief, companyId, refreshBriefStatus]);
 
   const handleKeyDown = useCallback((e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (showSlashMenu) {
@@ -1118,6 +1386,8 @@ export function ChatPage(_props: PluginPageProps) {
     currentModels,
     selectedModel,
     setSelectedModel,
+    onEnableGrill: () => setGoalPicker({ intent: "grill" }),
+    onRequireAlignment: () => setGoalPicker({ intent: "require_alignment" }),
   };
 
   return (
@@ -1218,7 +1488,15 @@ export function ChatPage(_props: PluginPageProps) {
       </div>
 
       {/* ── Main area ── */}
-      <div className="flex-1 flex flex-col min-w-0">
+      <div className="flex-1 flex flex-col min-w-0 relative">
+
+        {selectedThread?.mode === "grill" && (
+          <div className="border-b border-border bg-card px-8 py-2 flex items-center justify-between gap-3">
+            <div className="text-sm font-semibold text-foreground">Grill-Me · {boundGoal?.title ?? selectedThread.goalId ?? "Unknown goal"}</div>
+            {effectiveBriefStatus && <span className={`text-[11px] font-medium ${effectiveBriefStatus.status === "locked" ? "text-[#22c55e]" : "text-[#f59e0b]"}`}>{effectiveBriefStatus.status === "locked" ? "Brief locked" : "Brief pending"}</span>}
+          </div>
+        )}
+        {pageError && <div role="alert" className="border-b border-[rgba(239,68,68,0.2)] bg-[rgba(239,68,68,0.08)] px-8 py-2 text-xs text-[#ef4444] flex justify-between gap-3"><span>{pageError}</span><button type="button" onClick={() => setPageError("")} className="border-0 bg-transparent text-[#ef4444] cursor-pointer">Dismiss</button></div>}
 
         {/* ── Messages area ── */}
         <div className="chat-scroll flex-1 overflow-auto px-8 relative">
@@ -1303,7 +1581,7 @@ export function ChatPage(_props: PluginPageProps) {
 
           {/* Thread messages */}
           {selectedThreadId && messages?.map((msg) => (
-            <MessageRow key={msg.id} msg={msg} />
+            <MessageRow key={msg.id} msg={msg} activeBatchKey={activeBatchKey} submittedBatchKeys={displayedSubmittedBatchKeys} boundGoalId={selectedThread?.goalId ?? null} briefStatus={effectiveBriefStatus} notificationPending={briefOverride?.notificationPending === true} onSubmitAnswers={handleSubmitAnswers} onLockBrief={handleLockBrief} />
           ))}
 
           {/* Live streaming message */}
@@ -1335,6 +1613,7 @@ export function ChatPage(_props: PluginPageProps) {
             />
           </div>
         )}
+        {goalPicker && <GoalPicker goals={goals ?? []} intent={goalPicker.intent} busy={goalPickerBusy} error={pageError} onCancel={() => { setGoalPicker(null); setPageError(""); }} onSelect={handleGoalSelect} />}
       </div>
     </div>
   );
