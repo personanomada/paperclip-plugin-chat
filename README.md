@@ -7,7 +7,7 @@ Multi-adapter AI chat plugin for Paperclip. Provides a conversational interface 
 The plugin creates a chat UI inside the Paperclip plugin page slot. When a user sends a message, the plugin:
 
 1. Creates a thread (persisted in plugin state)
-2. Finds a compatible agent via `ctx.agents.list()` (prefers "Chat Assistant", falls back to role "general")
+2. Finds a compatible agent via `ctx.agents.list()` using the configured planning-agent selection order
 3. Creates or resumes an agent session via `ctx.agents.sessions`
 4. Streams the agent's response back to the UI
 
@@ -27,6 +27,22 @@ npm run build
 
 Produces `dist/worker.js` (server-side) and `dist/ui/index.js` (browser bundle).
 
+`@paperclipai/plugin-sdk@1.0.0` is still unpublished, so a clean install from npm cannot currently resolve this repository's declared SDK dependency. For local verification, use a Paperclip monorepo checkout without committing local paths or a generated lockfile:
+
+```bash
+# In a Paperclip monorepo checkout
+pnpm install --frozen-lockfile
+pnpm --filter @paperclipai/plugin-sdk build
+pnpm --filter @paperclipai/shared pack --pack-destination <pack-directory>
+pnpm --filter @paperclipai/plugin-sdk pack --pack-destination <pack-directory>
+
+# In this plugin checkout
+npm install --no-save --package-lock=false <pack-directory>/paperclipai-shared-*.tgz <pack-directory>/paperclipai-plugin-sdk-*.tgz
+npm run build
+```
+
+The standard build output remains `dist/worker.js` and `dist/ui/index.js`. Replace the tarball globs with the filenames produced by `pnpm pack` if your shell does not expand them.
+
 ### Docker deployment
 
 ```bash
@@ -45,6 +61,17 @@ Hard refresh the browser after deploying — the server caches bundles with ETag
 - Auto-generated thread titles from first message
 - Inline thread rename (double-click) and delete (with confirmation)
 
+### Grill-Me Planning
+
+- Goal-bound interviews ask independent questions in dependency-layer batches and defer dependent questions until their prerequisites are resolved
+- Every question shows the agent's recommendation; **Accept all recommendations** fills the batch but never submits it
+- One explicit submit sends one complete `grill_answers` payload for the current layer
+- The resulting `grill_brief` is reviewable before an explicit confirmation locks it to the goal
+- Locked briefs become read-only and display `lockedBy` and `lockedAt`
+- Thread headers show the bound goal, and pending or awaiting-human states produce activity and plugin-event signals
+- Alignment can be required from the UI, a slash command, or a configured issue label trigger
+- Notifications cover `alignment.pending`, `grill.awaiting_human`, and `brief.locked`, with duplicate delivery suppressed
+
 ### Slash Commands
 Type `/` in the input to access built-in commands:
 
@@ -60,6 +87,10 @@ Type `/` in the input to access built-in commands:
 | `/blocked` | Blocked tasks |
 | `/plan` | Plan and break down work |
 | `/handoff` | Hand off work to an agent |
+| `/grill <goalId>` | Bind the current or a new thread to a goal and start Grill-Me mode |
+| `/require-alignment <goalId>` | Mark a goal as requiring an aligned brief without starting an interview |
+
+Configured custom commands are merged into this menu. A `prompt` command sends its configured `value` as a chat message. An `action` command may invoke only the allow-listed `grill` or `require_alignment` action; arbitrary code and unknown actions are not accepted.
 
 ### Streaming
 The plugin supports real-time streaming via SSE (`ctx.streams`). During agent execution, users see live text output with a blinking cursor, tool activity indicators, and a stop button.
@@ -72,6 +103,32 @@ Navigate to **Settings > Plugins > Chat** (gear icon):
 |---------|-------------|
 | Default Adapter | Adapter type for new threads (`claude_local`, `codex_local`, `opencode_local`) |
 | System Prompt Override | Custom text appended to chat sessions |
+| `planningAgentId` | Exact planning agent ID to prefer when it is compatible |
+| `planningAgentRole` | Planning agent role to prefer when no compatible explicit ID matches |
+| `alignmentLabelId` | Stable issue label ID that marks the issue's goal pending when the label is present |
+| `customCommands` | Array of `{ name, description, type, value }`, where `type` is `prompt` or `action` |
+
+Planning-agent selection considers only non-terminated agents compatible with the thread adapter. The fallback order is: explicit `planningAgentId`, explicit `planningAgentRole`, an agent named `Chat Assistant`, an agent with role `general`, then the first compatible agent.
+
+## Brief Persistence and Fan-Out Signal
+
+Locking preserves the existing goal description and appends or replaces the plugin-owned `## Locked brief` section delimited by `<!-- paperclip-chat:locked-brief:start -->` and `<!-- paperclip-chat:locked-brief:end -->`. The authoritative structured record is stored in company-scoped plugin state. A locked record includes the brief, `lockedBy`, and `lockedAt`. There is no issue-comment fallback.
+
+The runtime tool name is `paperclip-chat:check_brief_status`. It accepts:
+
+```json
+{ "goalId": "<goal-id>" }
+```
+
+It returns `data.status` as `none`, `pending`, or `locked`, plus `data.lockedAt` as an ISO timestamp only for a locked brief. The response also includes the same data serialized in `content`. The tool is a coordination signal only. The plugin does not prevent another agent from decomposing or delegating a goal.
+
+### Required Agent Rule
+
+Add this rule to every agent and sub-agent that can decompose or delegate goals:
+
+> Before decomposing or delegating a goal that requires alignment, call `paperclip-chat:check_brief_status` with that goal's ID. Stop unless the returned status is `locked`.
+
+An optional central rule can also require agents to push back on unsound plans and concede only when the human explicitly overrules them. That behavior belongs in shared agent instructions and is outside this plugin. The plugin supplies the interview prompt and status signal, but it cannot enforce either rule in downstream agents.
 
 ## Plugin Capabilities
 
@@ -83,6 +140,12 @@ Navigate to **Settings > Plugins > Chat** (gear icon):
 | `agents.read` | Discover available agents/adapters |
 | `plugin.state.*` | Thread and message persistence |
 | `activity.log.write` | Activity logging |
+| `events.subscribe` | Listen for configured issue-label alignment triggers |
+| `events.emit` | Emit alignment, awaiting-human, and locked-brief notifications |
+| `goals.read` | List and validate bound goals |
+| `goals.update` | Persist the marked locked-brief section in goal descriptions |
+| `issues.read` | Resolve an updated issue's goal and stable label IDs |
+| `agent.tools.register` | Register the cross-agent brief-status signal |
 
 ## Architecture
 
@@ -131,3 +194,5 @@ See the [Testing Guide](docs/plugin-chat-testing-guide.md) for setup instruction
 | [Core Integration Spec](docs/chat-core-integration.md) | Recommendation for building chat as a core page |
 | [Streaming Implementation](docs/plugin-chat-streaming-implementation.md) | SSE streaming architecture notes |
 | [Stream Bus Gap](docs/stream-bus-wiring-gap.md) | Stream bus wiring analysis |
+| [Grill-Me Design](docs/superpowers/specs/2026-06-18-grill-me-design.md) | Planning-mode architecture and operational boundary |
+| [Grill-Me Acceptance Checklist](docs/grill-me-acceptance-checklist.md) | Automated evidence and unexecuted manual checks |
