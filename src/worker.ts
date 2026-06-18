@@ -8,8 +8,10 @@ import type {
   GoalOption,
   PluginChatConfig,
 } from "./types.js";
-import { parseGrillPayloads, prependGrillPrompt } from "./grill-protocol.js";
-import { briefStateKey, briefStatus, createPendingRecord, type GoalBriefRecord } from "./grill-state.js";
+import { parseGrillPayloads, prependGrillPrompt, validateGrillBrief } from "./grill-protocol.js";
+import { briefStateKey, briefStatus, createLockedRecord, createPendingRecord, type GoalBriefRecord } from "./grill-state.js";
+import { upsertLockedBriefSection } from "./brief.js";
+import manifest from "./manifest.js";
 import { selectPlanningAgent } from "./agent-selection.js";
 import { resolveCommand, type CustomSlashCommand } from "./commands.js";
 
@@ -28,6 +30,10 @@ interface ActiveRunControl {
 }
 
 const activeRuns = new Map<string, ActiveRunControl>();
+
+function isNonBlankString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
 
 function activeRunKey(companyId: string, threadId: string) {
   return `${companyId}:${threadId}`;
@@ -231,6 +237,10 @@ function pendingDeliveryKey(goalId: string) {
   return `alignment-pending-delivery:${goalId}`;
 }
 
+function lockedDeliveryKey(goalId: string) {
+  return `brief-locked-delivery:${goalId}`;
+}
+
 interface DeliveryState {
   activityDelivered: boolean;
   eventDelivered: boolean;
@@ -305,6 +315,68 @@ async function getBriefRecord(ctx: PluginContext, companyId: string, goalId: str
 
 async function saveBriefRecord(ctx: PluginContext, companyId: string, record: GoalBriefRecord): Promise<void> {
   await ctx.state.set({ scopeKind: "company", scopeId: companyId, stateKey: briefStateKey(record.goalId) }, record);
+}
+
+async function deliverLockedBriefNotifications(
+  ctx: PluginContext,
+  companyId: string,
+  record: GoalBriefRecord,
+): Promise<void> {
+  const scope = {
+    scopeKind: "company" as const,
+    scopeId: companyId,
+    stateKey: lockedDeliveryKey(record.goalId),
+  };
+  let state: DeliveryState;
+  try {
+    state = ((await ctx.state.get(scope)) as DeliveryState | null) ?? {
+      activityDelivered: false,
+      eventDelivered: false,
+    };
+  } catch (error) {
+    ctx.logger.warn("Brief locked notification checkpoint read failed", {
+      goalId: record.goalId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return;
+  }
+  const payload = {
+    goalId: record.goalId,
+    lockedBy: record.lockedBy,
+    lockedAt: record.lockedAt,
+  };
+
+  if (!state.activityDelivered) {
+    try {
+      await ctx.activity.log({
+        companyId,
+        message: "Planning brief locked",
+        entityType: "goal",
+        entityId: record.goalId,
+        metadata: { event: "brief.locked", lockedBy: record.lockedBy, lockedAt: record.lockedAt },
+      });
+      state.activityDelivered = true;
+      await ctx.state.set(scope, state);
+    } catch (error) {
+      ctx.logger.warn("Brief locked activity notification failed", {
+        goalId: record.goalId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  if (!state.eventDelivered) {
+    try {
+      await ctx.events.emit("brief.locked", companyId, payload);
+      state.eventDelivered = true;
+      await ctx.state.set(scope, state);
+    } catch (error) {
+      ctx.logger.warn("Brief locked event notification failed", {
+        goalId: record.goalId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
 }
 
 function normalizePluginConfig(raw: Record<string, unknown>): PluginChatConfig {
@@ -502,6 +574,26 @@ const plugin = definePlugin({
       return getBriefRecord(ctx, companyId, goalId);
     });
 
+    const briefStatusTool = manifest.tools?.find((tool) => tool.name === "check_brief_status");
+    if (!briefStatusTool) throw new Error("check_brief_status manifest declaration is missing");
+    ctx.tools.register("check_brief_status", briefStatusTool, async (params, runCtx) => {
+      if (
+        typeof params !== "object" || params === null || Array.isArray(params) ||
+        Object.keys(params).length !== 1 ||
+        !Object.prototype.hasOwnProperty.call(params, "goalId") ||
+        !isNonBlankString((params as Record<string, unknown>).goalId)
+      ) {
+        return { error: "Invalid parameters: goalId must be a nonblank string and no other fields are allowed" };
+      }
+      const goalId = (params as { goalId: string }).goalId;
+      const record = await getBriefRecord(ctx, runCtx.companyId, goalId);
+      const data = {
+        status: briefStatus(record),
+        lockedAt: record?.status === "locked" ? record.lockedAt : null,
+      };
+      return { data, content: JSON.stringify(data) };
+    });
+
     // ── Data: list available adapters ───────────────────────────────
     ctx.data.register("adapters", async (params: Record<string, unknown>) => {
       const companyId = params.companyId as string;
@@ -539,6 +631,43 @@ const plugin = definePlugin({
           { type: "claude_local", label: "Claude", available: true, models: [] },
         ] as ChatAdapterInfo[];
       }
+    });
+
+    ctx.actions.register("lockBrief", async (params: Record<string, unknown>, actionContext) => {
+      const companyId = params.companyId;
+      const goalId = params.goalId;
+      const brief = validateGrillBrief(params.brief);
+      if (!isNonBlankString(companyId)) throw new Error("companyId is required");
+      if (!isNonBlankString(goalId)) throw new Error("goalId is required");
+      if (!brief) throw new Error("A valid Grill brief is required");
+      if (brief.goal_id !== goalId) throw new Error("Brief goal_id must match goalId");
+      const actor = actionContext.actor;
+      if (actor.type !== "user" || !isNonBlankString(actor.userId)) {
+        throw new Error("An authenticated user is required to lock a brief");
+      }
+      const lockedBy = actor.userId;
+      const goal = await ctx.goals.get(goalId, companyId);
+      if (!goal) throw new Error(`Goal not found: ${goalId}`);
+
+      return serializeByKey(`brief-lock:${companyId}:${goalId}`, async () => {
+        const existing = await getBriefRecord(ctx, companyId, goalId);
+        if (existing?.status === "locked") {
+          await deliverLockedBriefNotifications(ctx, companyId, existing);
+          return existing;
+        }
+
+        const description = upsertLockedBriefSection(goal.description, brief);
+        await ctx.goals.update(goalId, { description }, companyId);
+        const locked = createLockedRecord(
+          goalId,
+          brief,
+          lockedBy,
+          new Date().toISOString(),
+        );
+        await saveBriefRecord(ctx, companyId, locked);
+        await deliverLockedBriefNotifications(ctx, companyId, locked);
+        return locked;
+      });
     });
 
     // ── Action: create thread ───────────────────────────────────────

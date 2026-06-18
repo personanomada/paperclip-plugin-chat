@@ -197,6 +197,10 @@ function isBrief(value: unknown): value is GrillBrief {
   );
 }
 
+export function validateGrillBrief(value: unknown): GrillBrief | null {
+  return isBrief(value) ? value : null;
+}
+
 export function parseGrillPayloads(text: string): GrillPayload[] {
   const payloads: GrillPayload[] = [];
   const openingFence = /^[\t ]*```json[\t ]*$/;
@@ -217,7 +221,12 @@ export function parseGrillPayloads(text: string): GrillPayload[] {
 
     try {
       const value: unknown = JSON.parse(blockLines.join("\n"));
-      if (isQuestionBatch(value) || isBrief(value)) payloads.push(value);
+      if (isQuestionBatch(value)) {
+        payloads.push(value);
+      } else {
+        const brief = validateGrillBrief(value);
+        if (brief) payloads.push(brief);
+      }
     } catch {
       // Malformed protocol blocks remain ordinary assistant text.
     }

@@ -12,6 +12,15 @@ const companyId = "company-1";
 const goalId = "goal-1";
 const now = new Date("2026-06-18T08:00:00.000Z");
 
+function grillBrief(id = goalId) {
+  return {
+    type: "grill_brief" as const, goal_id: id, why: "Reduce risk", what: "Ship safely",
+    constraints: ["No downtime"],
+    decisions: [{ question: "Release?", decision: "Stage it", rationale: "Limits impact" }],
+    open_questions: [], out_of_scope: ["Platform redesign"],
+  };
+}
+
 function company(): Company {
   return {
     id: companyId, name: "Acme", description: null, status: "active",
@@ -643,5 +652,191 @@ describe("worker Grill-Me integration", () => {
     expect(messages.at(-1)).toMatchObject({ content: text, metadata: { segments: [{ kind: "text", content: text }] } });
     expect(messages.at(-1)?.metadata?.grillPayloads).toBeUndefined();
     expect((await harness.getData<ChatThread[]>("threads", { companyId })).find((item) => item.id === thread.id)?.mode).toBe("grill");
+  });
+});
+
+describe("locked brief gate", () => {
+  let harness: TestHarness;
+
+  beforeEach(async () => { harness = await setup(); });
+
+  async function lock(
+    params: Record<string, unknown> = { companyId, goalId, brief: grillBrief() },
+    actor: Record<string, unknown> = { type: "user", userId: "user-1" },
+  ) {
+    return harness.performAction("lockBrief", params, { actor: actor as never, companyId });
+  }
+
+  it("reports none, pending, and locked tool states with goal and company isolation", async () => {
+    await harness.ctx.state.set(
+      { scopeKind: "company", scopeId: companyId, stateKey: briefStateKey("goal-2") },
+      createLockedRecord("goal-2", grillBrief("goal-2"), "other", "2026-01-01T00:00:00.000Z"),
+    );
+    await harness.ctx.state.set(
+      { scopeKind: "company", scopeId: "company-2", stateKey: briefStateKey(goalId) },
+      createLockedRecord(goalId, grillBrief(), "other", "2026-02-01T00:00:00.000Z"),
+    );
+
+    expect(await harness.executeTool("check_brief_status", { goalId: "goal-2" }, { companyId })).toMatchObject({
+      data: { status: "locked", lockedAt: "2026-01-01T00:00:00.000Z" },
+    });
+    expect(await harness.executeTool("check_brief_status", { goalId }, { companyId: "company-2" })).toMatchObject({
+      data: { status: "locked", lockedAt: "2026-02-01T00:00:00.000Z" },
+    });
+    expect(await harness.executeTool("check_brief_status", { goalId }, { companyId })).toEqual({
+      data: { status: "none", lockedAt: null },
+      content: JSON.stringify({ status: "none", lockedAt: null }),
+    });
+    await harness.ctx.state.set(
+      { scopeKind: "company", scopeId: companyId, stateKey: briefStateKey(goalId) },
+      { goalId, status: "pending", brief: null, lockedBy: null, lockedAt: null },
+    );
+    expect(await harness.executeTool("check_brief_status", { goalId }, { companyId })).toMatchObject({
+      data: { status: "pending", lockedAt: null },
+    });
+    await lock();
+    const result = await harness.executeTool("check_brief_status", { goalId }, { companyId });
+    expect(result.data).toMatchObject({ status: "locked", lockedAt: expect.any(String) });
+    expect(result.content).toBe(JSON.stringify(result.data));
+  });
+
+  it.each([null, {}, { goalId: " " }, { goalId, extra: true }])(
+    "returns a tool error for invalid params %#",
+    async (params) => {
+      await expect(harness.executeTool("check_brief_status", params, { companyId })).resolves.toMatchObject({
+        error: expect.stringMatching(/goalId|parameters/i),
+      });
+    },
+  );
+
+  it.each([
+    [{ type: "agent", agentId: "agent-1" }, /user/i],
+    [{ type: "system" }, /user/i],
+    [{ type: "unknown" }, /user/i],
+    [{ type: "user", userId: " " }, /user/i],
+  ])("rejects non-human lock actor %#", async (actor, message) => {
+    await expect(lock(undefined, actor)).rejects.toThrow(message);
+  });
+
+  it("rejects invalid briefs, goal mismatches, and missing goals", async () => {
+    await expect(lock({ companyId, goalId: " ", brief: grillBrief() })).rejects.toThrow(/goalId/i);
+    await expect(harness.performAction("lockBrief", { companyId: " ", goalId, brief: grillBrief() }, {
+      actor: { type: "user", userId: "user-1" },
+    })).rejects.toThrow(/companyId/i);
+    await expect(lock({ companyId, goalId, brief: { ...grillBrief(), unexpected: true } })).rejects.toThrow(/brief/i);
+    await expect(lock({ companyId, goalId, brief: grillBrief("goal-2") })).rejects.toThrow(/match/i);
+    await expect(lock({ companyId, goalId: "missing", brief: grillBrief("missing") })).rejects.toThrow(/goal/i);
+  });
+
+  it("updates the goal before locked state and notifications and preserves its description", async () => {
+    const order: string[] = [];
+    const update = harness.ctx.goals.update.bind(harness.ctx.goals);
+    const set = harness.ctx.state.set.bind(harness.ctx.state);
+    const log = harness.ctx.activity.log.bind(harness.ctx.activity);
+    const emit = harness.ctx.events.emit.bind(harness.ctx.events);
+    harness.ctx.goals.update = async (...args) => { order.push("goal"); return update(...args); };
+    harness.ctx.state.set = async (scope, value) => {
+      if (scope.stateKey === briefStateKey(goalId) && (value as { status?: string }).status === "locked") order.push("state");
+      return set(scope, value);
+    };
+    harness.ctx.activity.log = async (entry) => { if (entry.metadata?.event === "brief.locked") order.push("activity"); return log(entry); };
+    harness.ctx.events.emit = async (...args) => { if (args[0] === "brief.locked") order.push("event"); return emit(...args); };
+
+    const record = await lock() as { lockedBy: string; lockedAt: string };
+    const updated = await harness.ctx.goals.get(goalId, companyId);
+    expect(order).toEqual(["goal", "state", "activity", "event"]);
+    expect(updated?.description).toContain("Description\n\n<!-- paperclip-chat:locked-brief:start -->");
+    expect(updated?.description?.match(/paperclip-chat:locked-brief:start/g)).toHaveLength(1);
+    expect(record).toMatchObject({ lockedBy: "user-1", lockedAt: expect.stringMatching(/^\d{4}-\d\d-\d\dT/) });
+  });
+
+  it("keeps an existing lock read-only on repeat", async () => {
+    let updates = 0;
+    const update = harness.ctx.goals.update.bind(harness.ctx.goals);
+    harness.ctx.goals.update = async (...args) => { updates++; return update(...args); };
+    const first = await lock();
+    const description = (await harness.ctx.goals.get(goalId, companyId))?.description;
+    const second = await lock(
+      { companyId, goalId, brief: { ...grillBrief(), why: "Replacement" } },
+      { type: "user", userId: "user-2" },
+    );
+    expect(second).toEqual(first);
+    expect((await harness.ctx.goals.get(goalId, companyId))?.description).toBe(description);
+    expect(updates).toBe(1);
+  });
+
+  it("leaves pending state and emits nothing when goal update fails", async () => {
+    await harness.ctx.state.set(
+      { scopeKind: "company", scopeId: companyId, stateKey: briefStateKey(goalId) },
+      { goalId, status: "pending", brief: null, lockedBy: null, lockedAt: null },
+    );
+    const events: unknown[] = [];
+    harness.ctx.events.on("plugin.paperclip-chat.brief.locked", async (event) => { events.push(event.payload); });
+    harness.ctx.goals.update = async () => { throw new Error("update failed"); };
+    await expect(lock()).rejects.toThrow("update failed");
+    expect(harness.getState({ scopeKind: "company", scopeId: companyId, stateKey: briefStateKey(goalId) })).toMatchObject({ status: "pending" });
+    expect(harness.activity.filter((entry) => entry.metadata?.event === "brief.locked")).toHaveLength(0);
+    expect(events).toHaveLength(0);
+  });
+
+  it("does not expose locked status when the locked record write fails", async () => {
+    const set = harness.ctx.state.set.bind(harness.ctx.state);
+    harness.ctx.state.set = async (scope, value) => {
+      if (scope.stateKey === briefStateKey(goalId) && (value as { status?: string }).status === "locked") throw new Error("state failed");
+      return set(scope, value);
+    };
+    await expect(lock()).rejects.toThrow("state failed");
+    expect(await harness.executeTool("check_brief_status", { goalId }, { companyId })).toMatchObject({
+      data: { status: "none", lockedAt: null },
+    });
+  });
+
+  it.each(["activity", "event"] as const)("retries only a failed %s lock notification", async (failedChannel) => {
+    const payloads: unknown[] = [];
+    harness.ctx.events.on("plugin.paperclip-chat.brief.locked", async (event) => { payloads.push(event.payload); });
+    const log = harness.ctx.activity.log.bind(harness.ctx.activity);
+    const emit = harness.ctx.events.emit.bind(harness.ctx.events);
+    let fail = true;
+    harness.ctx.activity.log = async (entry) => {
+      if (failedChannel === "activity" && entry.metadata?.event === "brief.locked" && fail) throw new Error("activity down");
+      return log(entry);
+    };
+    harness.ctx.events.emit = async (...args) => {
+      if (failedChannel === "event" && args[0] === "brief.locked" && fail) throw new Error("event down");
+      return emit(...args);
+    };
+    const first = await lock();
+    expect(first).toMatchObject({ status: "locked" });
+    fail = false;
+    expect(await lock()).toEqual(first);
+    expect(harness.activity.filter((entry) => entry.metadata?.event === "brief.locked")).toHaveLength(1);
+    expect(payloads).toEqual([{ goalId, lockedBy: "user-1", lockedAt: (first as { lockedAt: string }).lockedAt }]);
+  });
+
+  it("keeps the lock successful when notification checkpoint reads fail and retries later", async () => {
+    const get = harness.ctx.state.get.bind(harness.ctx.state);
+    let fail = true;
+    harness.ctx.state.get = async (scope) => {
+      if (scope.stateKey === `brief-locked-delivery:${goalId}` && fail) throw new Error("checkpoint down");
+      return get(scope);
+    };
+    await expect(lock()).resolves.toMatchObject({ status: "locked" });
+    expect(harness.activity.filter((entry) => entry.metadata?.event === "brief.locked")).toHaveLength(0);
+    fail = false;
+    await lock();
+    expect(harness.activity.filter((entry) => entry.metadata?.event === "brief.locked")).toHaveLength(1);
+  });
+
+  it("serializes concurrent locks into one update and one notification per channel", async () => {
+    let updates = 0;
+    const payloads: unknown[] = [];
+    harness.ctx.events.on("plugin.paperclip-chat.brief.locked", async (event) => { payloads.push(event.payload); });
+    const update = harness.ctx.goals.update.bind(harness.ctx.goals);
+    harness.ctx.goals.update = async (...args) => { updates++; await new Promise((resolve) => setTimeout(resolve, 5)); return update(...args); };
+    const [first, second] = await Promise.all([lock(), lock()]);
+    expect(second).toEqual(first);
+    expect(updates).toBe(1);
+    expect(harness.activity.filter((entry) => entry.metadata?.event === "brief.locked")).toHaveLength(1);
+    expect(payloads).toHaveLength(1);
   });
 });

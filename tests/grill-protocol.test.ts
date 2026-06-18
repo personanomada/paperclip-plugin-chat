@@ -5,6 +5,7 @@ import {
   buildGrillAnswers,
   parseGrillPayloads,
   prependGrillPrompt,
+  validateGrillBrief,
 } from "../src/grill-protocol.js";
 
 function fenced(payload: unknown): string {
@@ -45,6 +46,12 @@ const brief = {
 };
 
 describe("Grill-Me protocol", () => {
+  it("strictly validates GrillBrief values outside fenced parsing", () => {
+    expect(validateGrillBrief(brief)).toEqual(brief);
+    expect(validateGrillBrief({ ...brief, why: " " })).toBeNull();
+    expect(validateGrillBrief({ ...brief, unexpected: true })).toBeNull();
+  });
+
   it("parses a valid fenced grill_questions payload", () => {
     expect(parseGrillPayloads(`Before\n${fenced(questionBatch)}\nAfter`)).toEqual([
       questionBatch,
