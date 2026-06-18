@@ -1061,6 +1061,9 @@ export function ChatPage(_props: PluginPageProps) {
     }
     return latest;
   }, [messages]);
+  const waitingBatchKey = selectedThread?.status === "running"
+    ? activeBatchKey
+    : awaitingBatchKey;
 
   // Slash command detection
   const slashMatch = input.match(/^\/(\w[\w-]*)(?:\s+(.*))?$/);
@@ -1576,7 +1579,7 @@ export function ChatPage(_props: PluginPageProps) {
 
           {/* Thread messages */}
           {selectedThreadId && messages?.map((msg) => (
-            <MessageRow key={msg.id} msg={msg} activeBatchKey={activeBatchKey} awaitingBatchKey={awaitingBatchKey} boundGoalId={selectedThread?.goalId ?? null} briefStatus={storedBriefStatus} notificationPending={briefStatusView?.notificationPending === true} onSubmitAnswers={handleSubmitAnswers} onLockBrief={handleLockBrief} />
+            <MessageRow key={msg.id} msg={msg} activeBatchKey={activeBatchKey} awaitingBatchKey={waitingBatchKey} boundGoalId={selectedThread?.goalId ?? null} briefStatus={storedBriefStatus} notificationPending={briefStatusView?.notificationPending === true} onSubmitAnswers={handleSubmitAnswers} onLockBrief={handleLockBrief} />
           ))}
 
           {/* Live streaming message */}
