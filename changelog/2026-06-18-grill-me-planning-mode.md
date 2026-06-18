@@ -9,7 +9,7 @@ Added the goal-bound Grill-Me planning workflow across F1 through F8:
 - F5: UI, `/grill <goalId>`, `/require-alignment <goalId>`, and stable issue-label entry paths.
 - F6: configurable planning-agent selection with deterministic fallbacks.
 - F7: configurable prompt and allow-listed action slash commands.
-- F8: deduplicated activity entries and plugin events for pending alignment, awaiting human input, and locked briefs.
+- F8: durable per-channel activity and plugin-event delivery for pending alignment, awaiting human input, and locked briefs. Repeats are suppressed in normal operation, but delivery is at-least-once. A successful channel may be duplicated on retry if its checkpoint write fails, preferring retry over silent loss.
 
 VERIFY confirmed against the Paperclip implementation that cross-agent tools are exposed when manifest-declared and registered with `ctx.tools.register`, and default to all agents; `goals.update` accepts the goal description; and session events retain raw assistant stdout text. Brief locking therefore appends or replaces the marked `## Locked brief` section in the goal description and keeps authoritative structured state in company-scoped plugin state. No issue-comment fallback is used.
 

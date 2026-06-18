@@ -70,7 +70,7 @@ Hard refresh the browser after deploying — the server caches bundles with ETag
 - Locked briefs become read-only and display `lockedBy` and `lockedAt`
 - Thread headers show the bound goal, and pending or awaiting-human states produce activity and plugin-event signals
 - Alignment can be required from the UI, a slash command, or a configured issue label trigger
-- Notifications cover `alignment.pending`, `grill.awaiting_human`, and `brief.locked`, with duplicate delivery suppressed
+- Notifications cover `alignment.pending`, `grill.awaiting_human`, and `brief.locked` using durable per-channel delivery checkpoints. Repeats are suppressed in normal operation, but delivery is at-least-once: if a channel succeeds and its checkpoint write fails, a later retry may duplicate that channel. This favors retry over silent loss.
 
 ### Slash Commands
 Type `/` in the input to access built-in commands:
