@@ -6,7 +6,7 @@ import manifest from "../src/manifest.js";
 import plugin from "../src/worker.js";
 import { GRILL_PROMPT } from "../src/grill-protocol.js";
 import { briefStateKey, createLockedRecord } from "../src/grill-state.js";
-import type { ChatMessage, ChatThread, PluginChatConfig } from "../src/types.js";
+import type { BriefStatusView, ChatMessage, ChatThread, PluginChatConfig } from "../src/types.js";
 
 const companyId = "company-1";
 const goalId = "goal-1";
@@ -209,7 +209,9 @@ describe("worker Grill-Me integration", () => {
     };
 
     const first = await createThread(harness, "grill", goalId);
-    expect(await harness.getData("briefStatus", { companyId, goalId })).toMatchObject({ status: "pending" });
+    expect(await harness.getData<BriefStatusView>("briefStatus", { companyId, goalId })).toMatchObject({
+      record: { status: "pending" }, notificationPending: false,
+    });
     expect((await harness.getData<ChatThread[]>("threads", { companyId })).some((thread) => thread.id === first.id)).toBe(true);
     fail = false;
     await createThread(harness, "grill", goalId);
@@ -257,9 +259,12 @@ describe("worker Grill-Me integration", () => {
       planningAgentId: "", planningAgentRole: "designer", alignmentLabelId: "",
       customCommands: [{ name: "valid", description: "Valid", type: "prompt", value: "Do it" }],
     });
-    expect(await harness.getData("briefStatus", { companyId, goalId })).toBeNull();
+    expect(await harness.getData<BriefStatusView>("briefStatus", { companyId, goalId })).toEqual({ record: null, notificationPending: false });
     await createThread(harness, "grill", goalId);
-    expect(await harness.getData("briefStatus", { companyId, goalId })).toMatchObject({ status: "pending" });
+    expect(await harness.getData<BriefStatusView>("briefStatus", { companyId, goalId })).toEqual({
+      record: { goalId, status: "pending", brief: null, lockedBy: null, lockedAt: null },
+      notificationPending: false,
+    });
   });
 
   it.each([
@@ -789,7 +794,7 @@ describe("locked brief gate", () => {
     expect(await harness.executeTool("check_brief_status", { goalId }, { companyId })).toMatchObject({
       data: { status: "none", lockedAt: null },
     });
-    expect(await harness.getData("briefStatus", { companyId, goalId })).toBeNull();
+    expect(await harness.getData<BriefStatusView>("briefStatus", { companyId, goalId })).toEqual({ record: null, notificationPending: false });
     await expect(lock()).resolves.toMatchObject({ status: "locked" });
   });
 
@@ -878,9 +883,15 @@ describe("locked brief gate", () => {
     };
     const first = await lock();
     expect(first).toMatchObject({ status: "locked", notificationPending: true });
+    expect(await harness.getData<BriefStatusView>("briefStatus", { companyId, goalId })).toMatchObject({
+      record: { status: "locked", brief: grillBrief() }, notificationPending: true,
+    });
     fail = false;
     expect(await lock()).toMatchObject({
       status: "locked", lockedAt: (first as { lockedAt: string }).lockedAt, notificationPending: false,
+    });
+    expect(await harness.getData<BriefStatusView>("briefStatus", { companyId, goalId })).toMatchObject({
+      record: { status: "locked", brief: grillBrief() }, notificationPending: false,
     });
     expect(harness.activity.filter((entry) => entry.metadata?.event === "brief.locked")).toHaveLength(1);
     expect(payloads).toEqual([{ goalId, lockedBy: "user-1", lockedAt: (first as { lockedAt: string }).lockedAt }]);

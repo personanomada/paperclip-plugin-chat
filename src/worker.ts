@@ -417,6 +417,28 @@ async function deliverLockedBriefNotifications(
   return !activityDelivered || !eventDelivered;
 }
 
+async function lockedBriefNotificationPending(
+  ctx: PluginContext,
+  companyId: string,
+  record: GoalBriefRecord | null,
+): Promise<boolean> {
+  if (record?.status !== "locked") return false;
+  try {
+    const state = await ctx.state.get({
+      scopeKind: "company",
+      scopeId: companyId,
+      stateKey: lockedDeliveryKey(record.goalId),
+    }) as DeliveryState | null;
+    return !state?.activityDelivered || !state?.eventDelivered;
+  } catch (error) {
+    ctx.logger.warn("Brief locked notification checkpoint read failed", {
+      goalId: record.goalId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return true;
+  }
+}
+
 function normalizePluginConfig(raw: Record<string, unknown>): PluginChatConfig {
   const stringValue = (value: unknown) => typeof value === "string" ? value.trim() : "";
   const customCommands: CustomSlashCommand[] = [];
@@ -661,8 +683,9 @@ const plugin = definePlugin({
     ctx.data.register("briefStatus", async (params: Record<string, unknown>) => {
       const companyId = typeof params.companyId === "string" ? params.companyId : "";
       const goalId = typeof params.goalId === "string" ? params.goalId : "";
-      if (!companyId || !goalId) return null;
-      return getBriefRecord(ctx, companyId, goalId);
+      if (!companyId || !goalId) return { record: null, notificationPending: false };
+      const record = await getBriefRecord(ctx, companyId, goalId);
+      return { record, notificationPending: await lockedBriefNotificationPending(ctx, companyId, record) };
     });
 
     const trustedCompanyId = (params: Record<string, unknown>, companyId: string | null | undefined) => {

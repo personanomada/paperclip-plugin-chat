@@ -6,6 +6,8 @@ import {
   parseGrillPayloads,
   prependGrillPrompt,
   recommendedAnswers,
+  grillBriefsEqual,
+  stripGrillPayloadBlocks,
   validateAnswers,
   validateGrillBrief,
   type GrillQuestionBatch,
@@ -123,6 +125,23 @@ describe("Grill-Me protocol", () => {
 
   it("parses a complete grill_brief payload", () => {
     expect(parseGrillPayloads(fenced(brief))).toEqual([brief]);
+  });
+
+  it("strips only valid recognized Grill blocks while preserving prose", () => {
+    const text = `Before\n${fenced(questionBatch)}\nBetween\n${fenced(brief)}\nAfter`;
+    expect(stripGrillPayloadBlocks(text)).toBe("Before\n\nBetween\n\nAfter");
+  });
+
+  it("leaves malformed and schema-invalid Grill-looking blocks visible", () => {
+    const malformed = "```json\n{\"type\":\"grill_questions\"\n```";
+    const invalid = fenced({ ...questionBatch, questions: [] });
+    const text = `${malformed}\n${invalid}`;
+    expect(stripGrillPayloadBlocks(text)).toBe(text);
+  });
+
+  it("compares briefs by their full structured content", () => {
+    expect(grillBriefsEqual(brief, structuredClone(brief))).toBe(true);
+    expect(grillBriefsEqual(brief, { ...brief, decisions: [{ ...brief.decisions[0], decision: "Ship now." }] })).toBe(false);
   });
 
   it("ignores malformed JSON and schema-invalid payloads", () => {

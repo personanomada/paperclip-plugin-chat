@@ -207,40 +207,82 @@ export function validateGrillBrief(value: unknown): GrillBrief | null {
   return isBrief(value) ? value : null;
 }
 
-export function parseGrillPayloads(text: string): GrillPayload[] {
-  const payloads: GrillPayload[] = [];
+interface GrillPayloadBlock {
+  payload: GrillPayload;
+  start: number;
+  end: number;
+}
+
+function scanGrillPayloadBlocks(text: string): GrillPayloadBlock[] {
+  const blocks: GrillPayloadBlock[] = [];
   const openingFence = /^[\t ]*```json[\t ]*$/;
   const closingFence = /^[\t ]*```[\t ]*$/;
   let blockLines: string[] | null = null;
+  let blockStart = 0;
+  let offset = 0;
 
-  for (const line of text.split(/\r?\n/)) {
+  for (const lineWithEnding of text.match(/[^\r\n]*(?:\r\n|\n|$)/g) ?? []) {
+    if (lineWithEnding.length === 0) continue;
+    const line = lineWithEnding.replace(/\r?\n$/, "");
     if (openingFence.test(line)) {
       blockLines = [];
+      blockStart = offset;
+      offset += lineWithEnding.length;
       continue;
     }
 
-    if (blockLines === null) continue;
+    if (blockLines === null) {
+      offset += lineWithEnding.length;
+      continue;
+    }
     if (!closingFence.test(line)) {
       blockLines.push(line);
+      offset += lineWithEnding.length;
       continue;
     }
 
     try {
       const value: unknown = JSON.parse(blockLines.join("\n"));
       if (isQuestionBatch(value)) {
-        payloads.push(value);
+        blocks.push({ payload: value, start: blockStart, end: offset + line.length });
       } else {
         const brief = validateGrillBrief(value);
-        if (brief) payloads.push(brief);
+        if (brief) blocks.push({ payload: brief, start: blockStart, end: offset + line.length });
       }
     } catch {
       // Malformed protocol blocks remain ordinary assistant text.
     }
 
     blockLines = null;
+    offset += lineWithEnding.length;
   }
 
-  return payloads;
+  return blocks;
+}
+
+export function parseGrillPayloads(text: string): GrillPayload[] {
+  return scanGrillPayloadBlocks(text).map((block) => block.payload);
+}
+
+export function stripGrillPayloadBlocks(text: string): string {
+  const blocks = scanGrillPayloadBlocks(text);
+  let cleaned = text;
+  for (let index = blocks.length - 1; index >= 0; index -= 1) {
+    const block = blocks[index]!;
+    cleaned = cleaned.slice(0, block.start) + cleaned.slice(block.end);
+  }
+  return cleaned;
+}
+
+export function grillBriefsEqual(left: GrillBrief, right: GrillBrief): boolean {
+  return left.type === right.type && left.goal_id === right.goal_id && left.why === right.why && left.what === right.what &&
+    left.constraints.length === right.constraints.length && left.constraints.every((value, index) => value === right.constraints[index]) &&
+    left.decisions.length === right.decisions.length && left.decisions.every((value, index) => {
+      const other = right.decisions[index];
+      return other !== undefined && value.question === other.question && value.decision === other.decision && value.rationale === other.rationale;
+    }) &&
+    left.open_questions.length === right.open_questions.length && left.open_questions.every((value, index) => value === right.open_questions[index]) &&
+    left.out_of_scope.length === right.out_of_scope.length && left.out_of_scope.every((value, index) => value === right.out_of_scope[index]);
 }
 
 export function buildGrillAnswers(

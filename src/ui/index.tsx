@@ -11,12 +11,13 @@ import type {
   ChatStreamEvent,
   GoalOption,
   PluginChatConfig,
+  BriefStatusView,
 } from "../types.js";
 import type { CustomSlashCommand } from "../commands.js";
 import { mergeCommands } from "../commands.js";
 import type { GoalBriefRecord } from "../grill-state.js";
 import type { GrillAnswer, GrillBrief, GrillPayload, GrillQuestionBatch } from "../grill-protocol.js";
-import { buildGrillAnswers, recommendedAnswers, validateAnswers } from "../grill-protocol.js";
+import { buildGrillAnswers, grillBriefsEqual, recommendedAnswers, stripGrillPayloadBlocks, validateAnswers } from "../grill-protocol.js";
 
 // ---------------------------------------------------------------------------
 // SVG Icons — match core chat UI icons
@@ -449,7 +450,6 @@ function formatTime(isoStr: string): string {
 // ---------------------------------------------------------------------------
 
 type GoalPickerIntent = "grill" | "require_alignment";
-type BriefLockResult = GoalBriefRecord & { notificationPending?: boolean };
 
 function GoalPicker({ goals, intent, busy, error, onCancel, onSelect }: {
   goals: GoalOption[];
@@ -558,33 +558,31 @@ function GrillBriefCard({ brief, boundGoalId, status, notificationPending, onLoc
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const mismatch = !boundGoalId || brief.goal_id !== boundGoalId;
-  const locked = !mismatch && status?.status === "locked";
-  const lock = async () => { setBusy(true); setError(""); try { await onLock(brief); setConfirming(false); } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); } finally { setBusy(false); } };
+  const goalLocked = !mismatch && status?.status === "locked";
+  const locked = goalLocked && status.brief !== null && grillBriefsEqual(status.brief, brief);
+  const lock = async (target = brief) => { setBusy(true); setError(""); try { await onLock(target); setConfirming(false); } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); } finally { setBusy(false); } };
   const list = (title: string, values: string[]) => values.length > 0 && <div><div className="text-xs font-semibold mt-3">{title}</div><ul className="mt-1 mb-0 pl-5 text-sm">{values.map((value, index) => <li key={index}>{value}</li>)}</ul></div>;
   return (
     <section className="my-3 rounded-xl border border-border bg-card p-4">
       <div className="flex items-center justify-between"><h3 className="text-sm font-semibold m-0">Grill-Me brief</h3><span className={`text-[11px] font-medium ${locked ? "text-[#22c55e]" : "text-[#f59e0b]"}`}>{locked ? "Locked" : "Pending review"}</span></div>
       {mismatch && <div className="mt-2 rounded-md bg-[rgba(239,68,68,0.08)] px-3 py-2 text-xs text-[#ef4444]">This brief belongs to a different goal and cannot be locked here.</div>}
+      {goalLocked && !locked && <div className="mt-2 rounded-md bg-accent px-3 py-2 text-xs text-muted-foreground">A different brief is already locked for this goal. This draft is review-only.</div>}
       <div className="mt-3"><div className="text-xs font-semibold">Why</div><div className="text-sm mt-1">{brief.why}</div></div>
       <div className="mt-3"><div className="text-xs font-semibold">What</div><div className="text-sm mt-1">{brief.what}</div></div>
       {list("Constraints", brief.constraints)}
       {brief.decisions.length > 0 && <div><div className="text-xs font-semibold mt-3">Decisions</div><div className="space-y-2 mt-1">{brief.decisions.map((decision, index) => <div key={index} className="rounded-md bg-accent px-3 py-2"><div className="text-sm font-medium">{decision.question}</div><div className="text-sm">{decision.decision}</div><div className="text-xs text-muted-foreground mt-1">{decision.rationale}</div></div>)}</div></div>}
       {list("Open questions", brief.open_questions)}{list("Out of scope", brief.out_of_scope)}
       {error && <div className="text-xs text-[#ef4444] mt-3">{error}</div>}
-      {locked ? <div className="text-xs text-muted-foreground mt-3">Locked by {status.lockedBy ?? "unknown"}{status.lockedAt ? ` on ${new Date(status.lockedAt).toLocaleString()}` : ""}</div> : !mismatch && <button type="button" disabled={busy} onClick={() => confirming ? lock() : setConfirming(true)} className="mt-3 rounded-md border-0 bg-primary px-3 py-2 text-xs text-white cursor-pointer disabled:opacity-50">{busy ? "Locking..." : confirming ? "Confirm lock brief" : "Lock brief"}</button>}
-      {locked && notificationPending && <div className="mt-3 flex items-center gap-2"><span className="text-xs text-[#f59e0b]">Notification pending</span><button type="button" disabled={busy} onClick={lock} className="rounded-md border border-border bg-transparent px-2 py-1 text-xs cursor-pointer">Retry notification</button></div>}
+      {locked ? <div className="text-xs text-muted-foreground mt-3">Locked by {status.lockedBy ?? "unknown"}{status.lockedAt ? ` on ${new Date(status.lockedAt).toLocaleString()}` : ""}</div> : !mismatch && !goalLocked && <button type="button" disabled={busy} onClick={() => confirming ? lock() : setConfirming(true)} className="mt-3 rounded-md border-0 bg-primary px-3 py-2 text-xs text-white cursor-pointer disabled:opacity-50">{busy ? "Locking..." : confirming ? "Confirm lock brief" : "Lock brief"}</button>}
+      {locked && notificationPending && <div className="mt-3 flex items-center gap-2"><span className="text-xs text-[#f59e0b]">Notification pending</span><button type="button" disabled={busy} onClick={() => status.brief && lock(status.brief)} className="rounded-md border border-border bg-transparent px-2 py-1 text-xs cursor-pointer">Retry notification</button></div>}
     </section>
   );
 }
 
-function stripStructuredJson(text: string): string {
-  return text.replace(/```json\s*[\s\S]*?"type"\s*:\s*"grill_(?:questions|brief)"[\s\S]*?```/g, "").trim();
-}
-
-function MessageRow({ msg, activeBatchKey, submittedBatchKeys, boundGoalId, briefStatus, notificationPending, onSubmitAnswers, onLockBrief }: {
+function MessageRow({ msg, activeBatchKey, awaitingBatchKey, boundGoalId, briefStatus, notificationPending, onSubmitAnswers, onLockBrief }: {
   msg: ChatMessage;
   activeBatchKey: string | null;
-  submittedBatchKeys: Set<string>;
+  awaitingBatchKey: string | null;
   boundGoalId: string | null;
   briefStatus: GoalBriefRecord | null | undefined;
   notificationPending: boolean;
@@ -595,6 +593,11 @@ function MessageRow({ msg, activeBatchKey, submittedBatchKeys, boundGoalId, brie
   const storedSegments = msg.metadata?.segments;
   const hasSegments = storedSegments && storedSegments.length > 0;
   const payloads = msg.metadata?.grillPayloads ?? [];
+  const hasPayloads = payloads.length > 0;
+  const cleanedContent = hasPayloads ? stripGrillPayloadBlocks(msg.content) : msg.content;
+  const activityGroups = hasPayloads && storedSegments
+    ? groupSegments(storedSegments.filter((segment) => segment.kind !== "text"))
+    : [];
 
   return (
     <div className="chat-msg-enter flex gap-3 py-4">
@@ -613,12 +616,17 @@ function MessageRow({ msg, activeBatchKey, submittedBatchKeys, boundGoalId, brie
         <div className="text-sm text-foreground leading-relaxed">
           {isUser ? (
             <p className="m-0 whitespace-pre-wrap"><IssueLinkedText text={msg.content} /></p>
+          ) : hasPayloads ? (
+            <>
+              {cleanedContent.trim() && <div className="chat-markdown"><Markdown remarkPlugins={[remarkGfm]} components={mdComponents}>{linkifyIssues(cleanedContent)}</Markdown></div>}
+              {activityGroups.map((group, index) => group.type === "activity" ? <ActivityGroup key={index} segments={group.segments} isLive={false} /> : null)}
+            </>
           ) : hasSegments ? (
             groupSegments(storedSegments).map((group, i) => {
               if (group.type === "text") {
                 return (
                   <div key={i} className="chat-markdown">
-                    <Markdown remarkPlugins={[remarkGfm]} components={mdComponents}>{linkifyIssues(stripStructuredJson(group.content))}</Markdown>
+                    <Markdown remarkPlugins={[remarkGfm]} components={mdComponents}>{linkifyIssues(group.content)}</Markdown>
                   </div>
                 );
               }
@@ -637,13 +645,13 @@ function MessageRow({ msg, activeBatchKey, submittedBatchKeys, boundGoalId, brie
             })
           ) : (
             <div className="chat-markdown">
-              <Markdown remarkPlugins={[remarkGfm]} components={mdComponents}>{linkifyIssues(stripStructuredJson(msg.content))}</Markdown>
+              <Markdown remarkPlugins={[remarkGfm]} components={mdComponents}>{linkifyIssues(msg.content)}</Markdown>
             </div>
           )}
           {payloads.map((payload: GrillPayload, index) => {
             const key = `${msg.id}:${index}`;
             return payload.type === "grill_questions"
-              ? <GrillQuestionForm key={key} batch={payload} active={key === activeBatchKey} waiting={submittedBatchKeys.has(key)} onSubmit={(answers) => onSubmitAnswers(payload, key, answers)} />
+              ? <GrillQuestionForm key={key} batch={payload} active={key === activeBatchKey} waiting={awaitingBatchKey === key} onSubmit={(answers) => onSubmitAnswers(payload, key, answers)} />
               : <GrillBriefCard key={key} brief={payload} boundGoalId={boundGoalId} status={briefStatus} notificationPending={notificationPending} onLock={onLockBrief} />;
           })}
         </div>
@@ -984,8 +992,7 @@ export function ChatPage(_props: PluginPageProps) {
   const [goalPicker, setGoalPicker] = useState<{ intent: GoalPickerIntent; commandName?: string } | null>(null);
   const [goalPickerBusy, setGoalPickerBusy] = useState(false);
   const [pageError, setPageError] = useState("");
-  const [submittedBatchKeys, setSubmittedBatchKeys] = useState<Set<string>>(new Set());
-  const [briefOverride, setBriefOverride] = useState<BriefLockResult | null>(null);
+  const [awaitingBatchKey, setAwaitingBatchKey] = useState<string | null>(null);
 
   const adjustTextareaHeight = useCallback(() => {
     const ta = textareaRef.current;
@@ -1016,7 +1023,7 @@ export function ChatPage(_props: PluginPageProps) {
   const { data: pluginConfig } = usePluginData<PluginChatConfig>("pluginConfig", { companyId });
   const selectedThread = threads?.find((t) => t.id === selectedThreadId) ?? null;
   const boundGoalId = selectedThread?.goalId ?? "";
-  const { data: storedBriefStatus, refresh: refreshBriefStatus } = usePluginData<GoalBriefRecord | null>("briefStatus", { companyId, goalId: boundGoalId });
+  const { data: briefStatusView, refresh: refreshBriefStatus } = usePluginData<BriefStatusView>("briefStatus", { companyId, goalId: boundGoalId });
   const createThread = usePluginAction("createThread");
   const deleteThread = usePluginAction("deleteThread");
   const sendMessage = usePluginAction("sendMessage");
@@ -1041,7 +1048,7 @@ export function ChatPage(_props: PluginPageProps) {
   const isStreaming = selectedThread?.status === "running" || sending;
   const commands = useMemo(() => mergeCommands(BUILTIN_COMMANDS, pluginConfig?.customCommands ?? []), [pluginConfig]);
   const boundGoal = goals?.find((goal) => goal.id === selectedThread?.goalId) ?? null;
-  const effectiveBriefStatus = briefOverride?.goalId === boundGoalId ? briefOverride : storedBriefStatus;
+  const storedBriefStatus = briefStatusView?.record;
 
   const activeBatchKey = useMemo(() => {
     let latest: string | null = null;
@@ -1054,24 +1061,6 @@ export function ChatPage(_props: PluginPageProps) {
     }
     return latest;
   }, [messages]);
-  const displayedSubmittedBatchKeys = useMemo(() => {
-    const result = new Set(submittedBatchKeys);
-    const batches: Array<{ key: string; layer: number }> = [];
-    for (const message of messages ?? []) {
-      message.metadata?.grillPayloads?.forEach((payload, index) => {
-        if (payload.type === "grill_questions") batches.push({ key: `${message.id}:${index}`, layer: payload.layer });
-      });
-      if (message.role !== "user") continue;
-      try {
-        const value = JSON.parse(message.content) as { type?: string; layer?: number };
-        if (value.type === "grill_answers") {
-          const match = [...batches].reverse().find((batch) => batch.layer === value.layer);
-          if (match) result.add(match.key);
-        }
-      } catch { /* Ordinary user prose is not a protocol answer. */ }
-    }
-    return result;
-  }, [messages, submittedBatchKeys]);
 
   // Slash command detection
   const slashMatch = input.match(/^\/(\w[\w-]*)(?:\s+(.*))?$/);
@@ -1141,8 +1130,7 @@ export function ChatPage(_props: PluginPageProps) {
     setStreamingThinking("");
     setStreamingError("");
     lastProcessedCount.current = 0;
-    setBriefOverride(null);
-    setSubmittedBatchKeys(new Set());
+    setAwaitingBatchKey(null);
     setPageError("");
   }, [selectedThreadId]);
 
@@ -1321,15 +1309,22 @@ export function ChatPage(_props: PluginPageProps) {
     const validation = validateAnswers(batch, answers);
     if (!validation.valid) throw new Error("Answers are incomplete or invalid");
     const payload = JSON.stringify(buildGrillAnswers(batch.layer, answers), null, 2);
-    await sendPrompt(payload);
-    setSubmittedBatchKeys((current) => new Set(current).add(key));
-  }, [sendPrompt]);
+    setAwaitingBatchKey(key);
+    try {
+      await sendPrompt(payload);
+      await refreshMessages();
+    } catch (cause) {
+      reportError("Could not submit Grill-Me answers", cause);
+      throw cause;
+    } finally {
+      setAwaitingBatchKey(null);
+    }
+  }, [sendPrompt, refreshMessages, reportError]);
 
   const handleLockBrief = useCallback(async (brief: GrillBrief) => {
     if (!selectedThread?.goalId) throw new Error("A bound goal is required to lock this brief");
     if (brief.goal_id !== selectedThread.goalId) throw new Error("Brief goal does not match the bound thread goal");
-    const result = await lockBrief({ goalId: selectedThread.goalId, brief, companyId }) as BriefLockResult;
-    setBriefOverride(result);
+    await lockBrief({ goalId: selectedThread.goalId, brief, companyId });
     await refreshBriefStatus();
   }, [selectedThread, lockBrief, companyId, refreshBriefStatus]);
 
@@ -1493,7 +1488,7 @@ export function ChatPage(_props: PluginPageProps) {
         {selectedThread?.mode === "grill" && (
           <div className="border-b border-border bg-card px-8 py-2 flex items-center justify-between gap-3">
             <div className="text-sm font-semibold text-foreground">Grill-Me · {boundGoal?.title ?? selectedThread.goalId ?? "Unknown goal"}</div>
-            {effectiveBriefStatus && <span className={`text-[11px] font-medium ${effectiveBriefStatus.status === "locked" ? "text-[#22c55e]" : "text-[#f59e0b]"}`}>{effectiveBriefStatus.status === "locked" ? "Brief locked" : "Brief pending"}</span>}
+            {storedBriefStatus && <span className={`text-[11px] font-medium ${storedBriefStatus.status === "locked" ? "text-[#22c55e]" : "text-[#f59e0b]"}`}>{storedBriefStatus.status === "locked" ? "Brief locked" : "Brief pending"}</span>}
           </div>
         )}
         {pageError && <div role="alert" className="border-b border-[rgba(239,68,68,0.2)] bg-[rgba(239,68,68,0.08)] px-8 py-2 text-xs text-[#ef4444] flex justify-between gap-3"><span>{pageError}</span><button type="button" onClick={() => setPageError("")} className="border-0 bg-transparent text-[#ef4444] cursor-pointer">Dismiss</button></div>}
@@ -1581,7 +1576,7 @@ export function ChatPage(_props: PluginPageProps) {
 
           {/* Thread messages */}
           {selectedThreadId && messages?.map((msg) => (
-            <MessageRow key={msg.id} msg={msg} activeBatchKey={activeBatchKey} submittedBatchKeys={displayedSubmittedBatchKeys} boundGoalId={selectedThread?.goalId ?? null} briefStatus={effectiveBriefStatus} notificationPending={briefOverride?.notificationPending === true} onSubmitAnswers={handleSubmitAnswers} onLockBrief={handleLockBrief} />
+            <MessageRow key={msg.id} msg={msg} activeBatchKey={activeBatchKey} awaitingBatchKey={awaitingBatchKey} boundGoalId={selectedThread?.goalId ?? null} briefStatus={storedBriefStatus} notificationPending={briefStatusView?.notificationPending === true} onSubmitAnswers={handleSubmitAnswers} onLockBrief={handleLockBrief} />
           ))}
 
           {/* Live streaming message */}

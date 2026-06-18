@@ -1,5 +1,6 @@
 import type { GrillPayload } from "./grill-protocol.js";
 import type { CustomSlashCommand } from "./commands.js";
+import type { GoalBriefRecord } from "./grill-state.js";
 
 /** A chat thread stored in plugin state */
 export interface ChatThread {
@@ -48,6 +49,11 @@ export interface PluginChatConfig {
   planningAgentRole: string;
   alignmentLabelId: string;
   customCommands: CustomSlashCommand[];
+}
+
+export interface BriefStatusView {
+  record: GoalBriefRecord | null;
+  notificationPending: boolean;
 }
 
 export type ChatSegment =
