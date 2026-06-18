@@ -310,7 +310,35 @@ async function saveMessages(ctx: PluginContext, threadId: string, msgs: ChatMess
 
 async function getBriefRecord(ctx: PluginContext, companyId: string, goalId: string): Promise<GoalBriefRecord | null> {
   const raw = await ctx.state.get({ scopeKind: "company", scopeId: companyId, stateKey: briefStateKey(goalId) });
-  return (raw as GoalBriefRecord) ?? null;
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const value = raw as Record<string, unknown>;
+  const expectedKeys = ["goalId", "status", "brief", "lockedBy", "lockedAt"];
+  if (
+    Object.keys(value).length !== expectedKeys.length ||
+    !Object.keys(value).every((key) => expectedKeys.includes(key)) ||
+    value.goalId !== goalId
+  ) {
+    return null;
+  }
+  if (
+    value.status === "pending" && value.brief === null &&
+    value.lockedBy === null && value.lockedAt === null
+  ) {
+    return value as unknown as GoalBriefRecord;
+  }
+  const brief = validateGrillBrief(value.brief);
+  if (
+    value.status !== "locked" || !brief || brief.goal_id !== goalId ||
+    !isNonBlankString(value.lockedBy) || !isNonBlankString(value.lockedAt)
+  ) {
+    return null;
+  }
+  try {
+    if (new Date(value.lockedAt).toISOString() !== value.lockedAt) return null;
+  } catch {
+    return null;
+  }
+  return value as unknown as GoalBriefRecord;
 }
 
 async function saveBriefRecord(ctx: PluginContext, companyId: string, record: GoalBriefRecord): Promise<void> {
@@ -321,7 +349,7 @@ async function deliverLockedBriefNotifications(
   ctx: PluginContext,
   companyId: string,
   record: GoalBriefRecord,
-): Promise<void> {
+): Promise<boolean> {
   const scope = {
     scopeKind: "company" as const,
     scopeId: companyId,
@@ -338,7 +366,7 @@ async function deliverLockedBriefNotifications(
       goalId: record.goalId,
       error: error instanceof Error ? error.message : String(error),
     });
-    return;
+    return true;
   }
   const payload = {
     goalId: record.goalId,
@@ -346,7 +374,23 @@ async function deliverLockedBriefNotifications(
     lockedAt: record.lockedAt,
   };
 
-  if (!state.activityDelivered) {
+  let eventDelivered = state.eventDelivered;
+  let activityDelivered = state.activityDelivered;
+
+  if (!eventDelivered) {
+    try {
+      await ctx.events.emit("brief.locked", companyId, payload);
+      await ctx.state.set(scope, { activityDelivered, eventDelivered: true });
+      eventDelivered = true;
+    } catch (error) {
+      ctx.logger.warn("Brief locked event notification failed", {
+        goalId: record.goalId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  if (!activityDelivered) {
     try {
       await ctx.activity.log({
         companyId,
@@ -355,8 +399,8 @@ async function deliverLockedBriefNotifications(
         entityId: record.goalId,
         metadata: { event: "brief.locked", lockedBy: record.lockedBy, lockedAt: record.lockedAt },
       });
-      state.activityDelivered = true;
-      await ctx.state.set(scope, state);
+      await ctx.state.set(scope, { activityDelivered: true, eventDelivered });
+      activityDelivered = true;
     } catch (error) {
       ctx.logger.warn("Brief locked activity notification failed", {
         goalId: record.goalId,
@@ -364,19 +408,7 @@ async function deliverLockedBriefNotifications(
       });
     }
   }
-
-  if (!state.eventDelivered) {
-    try {
-      await ctx.events.emit("brief.locked", companyId, payload);
-      state.eventDelivered = true;
-      await ctx.state.set(scope, state);
-    } catch (error) {
-      ctx.logger.warn("Brief locked event notification failed", {
-        goalId: record.goalId,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
-  }
+  return !activityDelivered || !eventDelivered;
 }
 
 function normalizePluginConfig(raw: Record<string, unknown>): PluginChatConfig {
@@ -634,10 +666,13 @@ const plugin = definePlugin({
     });
 
     ctx.actions.register("lockBrief", async (params: Record<string, unknown>, actionContext) => {
-      const companyId = params.companyId;
+      const companyId = actionContext.companyId;
       const goalId = params.goalId;
       const brief = validateGrillBrief(params.brief);
       if (!isNonBlankString(companyId)) throw new Error("companyId is required");
+      if (params.companyId !== undefined && params.companyId !== companyId) {
+        throw new Error("params companyId must match the authenticated company scope");
+      }
       if (!isNonBlankString(goalId)) throw new Error("goalId is required");
       if (!brief) throw new Error("A valid Grill brief is required");
       if (brief.goal_id !== goalId) throw new Error("Brief goal_id must match goalId");
@@ -646,16 +681,16 @@ const plugin = definePlugin({
         throw new Error("An authenticated user is required to lock a brief");
       }
       const lockedBy = actor.userId;
-      const goal = await ctx.goals.get(goalId, companyId);
-      if (!goal) throw new Error(`Goal not found: ${goalId}`);
 
       return serializeByKey(`brief-lock:${companyId}:${goalId}`, async () => {
         const existing = await getBriefRecord(ctx, companyId, goalId);
         if (existing?.status === "locked") {
-          await deliverLockedBriefNotifications(ctx, companyId, existing);
-          return existing;
+          const notificationPending = await deliverLockedBriefNotifications(ctx, companyId, existing);
+          return { ...existing, notificationPending };
         }
 
+        const goal = await ctx.goals.get(goalId, companyId);
+        if (!goal) throw new Error(`Goal not found: ${goalId}`);
         const description = upsertLockedBriefSection(goal.description, brief);
         await ctx.goals.update(goalId, { description }, companyId);
         const locked = createLockedRecord(
@@ -665,8 +700,8 @@ const plugin = definePlugin({
           new Date().toISOString(),
         );
         await saveBriefRecord(ctx, companyId, locked);
-        await deliverLockedBriefNotifications(ctx, companyId, locked);
-        return locked;
+        const notificationPending = await deliverLockedBriefNotifications(ctx, companyId, locked);
+        return { ...locked, notificationPending };
       });
     });
 
