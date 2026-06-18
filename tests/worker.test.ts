@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import type { Agent, Company, Goal } from "@paperclipai/plugin-sdk";
+import type { Agent, Company, Goal, Issue } from "@paperclipai/plugin-sdk";
 import { createTestHarness, type TestHarness } from "@paperclipai/plugin-sdk/testing";
 
 import manifest from "../src/manifest.js";
@@ -52,6 +52,22 @@ function agent(id: string, overrides: Partial<Agent> = {}): Agent {
   } as Agent;
 }
 
+function issue(id = "issue-1", overrides: Partial<Issue> = {}): Issue {
+  return {
+    id, companyId, projectId: null, projectWorkspaceId: null, goalId,
+    parentId: null, title: `Issue ${id}`, description: null, status: "todo",
+    workMode: "execution", priority: "medium", assigneeAgentId: null,
+    assigneeUserId: null, checkoutRunId: null, executionRunId: null,
+    executionAgentNameKey: null, executionLockedAt: null, createdByAgentId: null,
+    createdByUserId: null, issueNumber: 1, identifier: `ACME-${id}`,
+    requestDepth: 0, billingCode: null, assigneeAdapterOverrides: null,
+    executionWorkspaceId: null, executionWorkspacePreference: null,
+    executionWorkspaceSettings: null, startedAt: null, completedAt: null,
+    cancelledAt: null, hiddenAt: null, labelIds: ["align"], createdAt: now,
+    updatedAt: now, ...overrides,
+  } as Issue;
+}
+
 async function setup(config: Record<string, unknown> = {}) {
   const harness = createTestHarness({ manifest, config });
   harness.seed({
@@ -64,6 +80,10 @@ async function setup(config: Record<string, unknown> = {}) {
   });
   await plugin.definition.setup(harness.ctx);
   return harness;
+}
+
+function actionScope(company = companyId) {
+  return { actor: { type: "system" as const }, companyId: company };
 }
 
 async function createThread(harness: TestHarness, mode: "chat" | "grill" = "chat", boundGoalId?: string) {
@@ -887,5 +907,190 @@ describe("locked brief gate", () => {
     expect(updates).toBe(1);
     expect(harness.activity.filter((entry) => entry.metadata?.event === "brief.locked")).toHaveLength(1);
     expect(payloads).toHaveLength(1);
+  });
+});
+
+describe("alignment triggers and custom command actions", () => {
+  let harness: TestHarness;
+
+  beforeEach(async () => { harness = await setup(); });
+
+  it("requires trusted action scope and an existing goal", async () => {
+    await expect(harness.performAction("requireAlignment", { goalId }, { actor: { type: "system" } }))
+      .rejects.toThrow(/companyId/i);
+    await expect(harness.performAction("requireAlignment", { companyId: "spoofed", goalId }, {
+      actor: { type: "system", companyId },
+    }))
+      .rejects.toThrow(/match/i);
+    await expect(harness.performAction("requireAlignment", { goalId: " " }, actionScope()))
+      .rejects.toThrow(/goalId/i);
+    await expect(harness.performAction("requireAlignment", { goalId: "missing" }, actionScope()))
+      .rejects.toThrow("Goal not found: missing");
+  });
+
+  it("returns pending or locked state and delivers each notification once", async () => {
+    const events: unknown[] = [];
+    harness.ctx.events.on("plugin.paperclip-chat.alignment.pending", async (event) => { events.push(event.payload); });
+    await expect(harness.performAction("requireAlignment", { goalId }, actionScope())).resolves.toEqual({
+      goalId, status: "pending", brief: null, lockedBy: null, lockedAt: null, notificationPending: false,
+    });
+    await harness.performAction("requireAlignment", { goalId }, actionScope());
+    expect(events).toEqual([{ goalId }]);
+    expect(harness.activity.filter((entry) => entry.metadata?.event === "alignment.pending")).toEqual([{
+      companyId, message: "Alignment interview pending", entityType: "goal", entityId: goalId,
+      metadata: { event: "alignment.pending" },
+    }]);
+
+    const locked = createLockedRecord(goalId, grillBrief(), "user-1", now.toISOString());
+    await harness.ctx.state.set({ scopeKind: "company", scopeId: companyId, stateKey: briefStateKey(goalId) }, locked);
+    await expect(harness.performAction("requireAlignment", { goalId }, actionScope()))
+      .resolves.toEqual({ ...locked, notificationPending: false });
+    expect(harness.getState({ scopeKind: "company", scopeId: companyId, stateKey: briefStateKey(goalId) })).toEqual(locked);
+  });
+
+  it.each(["activity", "event"] as const)("retries only failed %s delivery from the action", async (failedChannel) => {
+    const events: unknown[] = [];
+    harness.ctx.events.on("plugin.paperclip-chat.alignment.pending", async (event) => { events.push(event.payload); });
+    const originalLog = harness.ctx.activity.log.bind(harness.ctx.activity);
+    const originalEmit = harness.ctx.events.emit.bind(harness.ctx.events);
+    let fail = true;
+    harness.ctx.activity.log = async (entry) => {
+      if (failedChannel === "activity" && entry.metadata?.event === "alignment.pending" && fail) throw new Error("down");
+      return originalLog(entry);
+    };
+    harness.ctx.events.emit = async (name, cid, payload) => {
+      if (failedChannel === "event" && name === "alignment.pending" && fail) throw new Error("down");
+      return originalEmit(name, cid, payload);
+    };
+    await expect(harness.performAction("requireAlignment", { goalId }, actionScope()))
+      .resolves.toMatchObject({ notificationPending: true });
+    fail = false;
+    await expect(harness.performAction("requireAlignment", { goalId }, actionScope()))
+      .resolves.toMatchObject({ notificationPending: false });
+    expect(events).toEqual([{ goalId }]);
+    expect(harness.activity.filter((entry) => entry.metadata?.event === "alignment.pending")).toHaveLength(1);
+  });
+
+  it("binds an empty thread, accepts the same bind, and rejects message retargets", async () => {
+    const empty = await createThread(harness);
+    await expect(harness.performAction("enableGrill", { threadId: empty.id, goalId }, actionScope()))
+      .resolves.toMatchObject({ mode: "grill", goalId });
+    await harness.ctx.state.set({ scopeKind: "instance", scopeId: "global", stateKey: `messages:${empty.id}` }, [{
+      id: "message-0", threadId: empty.id, role: "user", content: "hello", metadata: null, createdAt: now.toISOString(),
+    }]);
+    await expect(harness.performAction("enableGrill", { threadId: empty.id, goalId }, actionScope()))
+      .resolves.toMatchObject({ mode: "grill", goalId });
+
+    const used = await createThread(harness);
+    await harness.ctx.state.set({ scopeKind: "instance", scopeId: "global", stateKey: `messages:${used.id}` }, [{
+      id: "message-1", threadId: used.id, role: "user", content: "hello", metadata: null, createdAt: now.toISOString(),
+    }]);
+    await expect(harness.performAction("enableGrill", { threadId: used.id, goalId }, actionScope()))
+      .rejects.toThrow(/messages/i);
+    await expect(harness.performAction("enableGrill", { threadId: "missing", goalId }, actionScope()))
+      .rejects.toThrow(/Thread not found/i);
+  });
+
+  it("binds a locked goal for read-only context without downgrading it", async () => {
+    const thread = await createThread(harness);
+    const locked = createLockedRecord(goalId, grillBrief(), "user-1", now.toISOString());
+    await harness.ctx.state.set({ scopeKind: "company", scopeId: companyId, stateKey: briefStateKey(goalId) }, locked);
+    await expect(harness.performAction("enableGrill", { threadId: thread.id, goalId }, actionScope()))
+      .resolves.toMatchObject({ mode: "grill", goalId });
+    expect(harness.getState({ scopeKind: "company", scopeId: companyId, stateKey: briefStateKey(goalId) })).toEqual(locked);
+  });
+
+  it("rejects enableGrill spoofing, missing goals, and cross-company threads", async () => {
+    const thread = await createThread(harness);
+    await expect(harness.performAction("enableGrill", { companyId: "spoofed", threadId: thread.id, goalId }, {
+      actor: { type: "system", companyId },
+    }))
+      .rejects.toThrow(/match/i);
+    await expect(harness.performAction("enableGrill", { threadId: thread.id, goalId: "missing" }, actionScope()))
+      .rejects.toThrow("Goal not found: missing");
+    await expect(harness.performAction("enableGrill", { threadId: thread.id, goalId }, actionScope("company-2")))
+      .rejects.toThrow(/Thread not found/i);
+  });
+
+  it("executes prompt, require-alignment, and grill custom commands only", async () => {
+    const thread = await createThread(harness);
+    harness.setConfig({ customCommands: [
+      { name: "Ask", description: "Ask", type: "prompt", value: "Explain this" },
+      { name: "Align", description: "Align", type: "action", value: "require_alignment" },
+      { name: "Grill", description: "Grill", type: "action", value: "grill" },
+      { name: "Danger", description: "Danger", type: "action", value: "deleteThread" },
+    ] });
+    await expect(harness.performAction("executeCustomCommand", { name: " ASK " }, actionScope()))
+      .resolves.toEqual({ kind: "prompt", prompt: "Explain this" });
+    await expect(harness.performAction("executeCustomCommand", { name: "align", goalId }, actionScope()))
+      .resolves.toMatchObject({ status: "pending", notificationPending: false });
+    await expect(harness.performAction("executeCustomCommand", { name: "grill", threadId: thread.id, goalId }, actionScope()))
+      .resolves.toMatchObject({ mode: "grill", goalId });
+    await expect(harness.performAction("executeCustomCommand", { name: "danger", threadId: thread.id }, actionScope()))
+      .rejects.toThrow(/not found/i);
+    expect((await harness.getData<ChatThread[]>("threads", { companyId })).some((item) => item.id === thread.id)).toBe(true);
+  });
+
+  it("rejects invalid, missing, underspecified, and spoofed custom commands", async () => {
+    harness.setConfig({ customCommands: [
+      { name: "align", description: "Align", type: "action", value: "require_alignment" },
+      { name: "grill", description: "Grill", type: "action", value: "grill" },
+    ] });
+    await expect(harness.performAction("executeCustomCommand", { name: "bad name" }, actionScope())).rejects.toThrow(/name/i);
+    await expect(harness.performAction("executeCustomCommand", { name: "missing" }, actionScope())).rejects.toThrow(/not found/i);
+    await expect(harness.performAction("executeCustomCommand", { name: "align" }, actionScope())).rejects.toThrow(/goalId/i);
+    await expect(harness.performAction("executeCustomCommand", { name: "grill", goalId }, actionScope())).rejects.toThrow(/threadId/i);
+    await expect(harness.performAction("executeCustomCommand", { companyId: "spoofed", name: "align", goalId }, {
+      actor: { type: "system", companyId },
+    }))
+      .rejects.toThrow(/match/i);
+  });
+
+  it("uses current label config and emits exact label source payloads", async () => {
+    harness.seed({ issues: [issue()] });
+    const events: unknown[] = [];
+    harness.ctx.events.on("plugin.paperclip-chat.alignment.pending", async (event) => { events.push(event.payload); });
+    harness.setConfig({ alignmentLabelId: "old" });
+    await harness.emit("issue.updated", {}, { companyId, entityId: "issue-1", entityType: "issue" });
+    harness.setConfig({ alignmentLabelId: "align" });
+    await harness.emit("issue.updated", { issueId: "payload-spoof" }, { companyId, entityId: "issue-1", entityType: "issue" });
+    expect(events).toEqual([{ goalId, source: "label", issueId: "issue-1" }]);
+    expect(harness.activity.filter((entry) => entry.metadata?.event === "alignment.pending")).toEqual([{
+      companyId, message: "Alignment interview pending", entityType: "goal", entityId: goalId,
+      metadata: { event: "alignment.pending", source: "label", issueId: "issue-1" },
+    }]);
+  });
+
+  it("ignores unrelated, missing, goal-less, and cross-company issues", async () => {
+    harness.setConfig({ alignmentLabelId: "align" });
+    harness.seed({ issues: [
+      issue("unrelated", { labelIds: ["other"] }),
+      issue("no-goal", { goalId: null }),
+      issue("other-company", { companyId: "company-2" }),
+    ] });
+    for (const id of ["unrelated", "no-goal", "missing", "other-company"]) {
+      await harness.emit("issue.updated", {}, { companyId, entityId: id, entityType: "issue" });
+    }
+    expect(harness.activity.filter((entry) => entry.metadata?.event === "alignment.pending")).toEqual([]);
+    expect(harness.getState({ scopeKind: "company", scopeId: companyId, stateKey: briefStateKey(goalId) })).toBeUndefined();
+  });
+
+  it("deduplicates duplicate label events and retries partial delivery", async () => {
+    harness.setConfig({ alignmentLabelId: "align" });
+    harness.seed({ issues: [issue()] });
+    const events: unknown[] = [];
+    harness.ctx.events.on("plugin.paperclip-chat.alignment.pending", async (event) => { events.push(event.payload); });
+    const originalLog = harness.ctx.activity.log.bind(harness.ctx.activity);
+    let fail = true;
+    harness.ctx.activity.log = async (entry) => {
+      if (entry.metadata?.event === "alignment.pending" && fail) throw new Error("down");
+      return originalLog(entry);
+    };
+    await harness.emit("issue.updated", {}, { companyId, entityId: "issue-1", entityType: "issue" });
+    fail = false;
+    await harness.emit("issue.updated", {}, { companyId, entityId: "issue-1", entityType: "issue" });
+    await harness.emit("issue.updated", {}, { companyId, entityId: "issue-1", entityType: "issue" });
+    expect(events).toEqual([{ goalId, source: "label", issueId: "issue-1" }]);
+    expect(harness.activity.filter((entry) => entry.metadata?.event === "alignment.pending")).toHaveLength(1);
   });
 });

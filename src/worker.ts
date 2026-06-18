@@ -13,7 +13,7 @@ import { briefStateKey, briefStatus, createLockedRecord, createPendingRecord, ty
 import { upsertLockedBriefSection } from "./brief.js";
 import manifest from "./manifest.js";
 import { selectPlanningAgent } from "./agent-selection.js";
-import { resolveCommand, type CustomSlashCommand } from "./commands.js";
+import { normalizeCommandName, resolveCommand, type CustomSlashCommand } from "./commands.js";
 
 const PLUGIN_NAME = "paperclip-chat";
 const keyedSerialTails = new Map<string, Promise<void>>();
@@ -245,6 +245,8 @@ interface DeliveryState {
   activityDelivered: boolean;
   eventDelivered: boolean;
   threadId?: string;
+  source?: "label";
+  issueId?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -441,22 +443,47 @@ function normalizePluginConfig(raw: Record<string, unknown>): PluginChatConfig {
   };
 }
 
-async function requireAlignment(ctx: PluginContext, companyId: string, goalId: string, threadId: string): Promise<boolean> {
+interface AlignmentSource {
+  threadId?: string;
+  source?: "label";
+  issueId?: string;
+}
+
+async function requireAlignment(
+  ctx: PluginContext,
+  companyId: string,
+  goalId: string,
+  source: AlignmentSource = {},
+): Promise<GoalBriefRecord & { notificationPending: boolean }> {
   return serializeByKey(`alignment:${companyId}:${goalId}`, async () => {
+    const goal = await ctx.goals.get(goalId, companyId);
+    if (!goal) throw new Error(`Goal not found: ${goalId}`);
     const existing = await getBriefRecord(ctx, companyId, goalId);
     const status = briefStatus(existing);
-    if (status !== "none" && status !== "pending") return false;
-    const created = status === "none";
-    if (created) await saveBriefRecord(ctx, companyId, createPendingRecord(goalId));
+    if (status === "locked") return { ...existing!, notificationPending: false };
+    const record = status === "none" ? createPendingRecord(goalId) : existing!;
+    if (status === "none") await saveBriefRecord(ctx, companyId, record);
     const scope = { scopeKind: "company" as const, scopeId: companyId, stateKey: pendingDeliveryKey(goalId) };
     const state = ((await ctx.state.get(scope)) as DeliveryState | null) ?? {
-      threadId,
       activityDelivered: false,
       eventDelivered: false,
+      ...(source.threadId ? { threadId: source.threadId } : {}),
+      ...(source.source ? { source: source.source } : {}),
+      ...(source.issueId ? { issueId: source.issueId } : {}),
     };
-    const deliveryThreadId = state.threadId ?? threadId;
-    state.threadId = deliveryThreadId;
     await ctx.state.set(scope, state);
+    const notificationPayload = {
+      goalId,
+      ...(state.threadId ? { threadId: state.threadId } : {}),
+      ...(state.source ? { source: state.source } : {}),
+      ...(state.issueId ? { issueId: state.issueId } : {}),
+    };
+    const activityMetadata = {
+      event: "alignment.pending",
+      ...(state.threadId ? { threadId: state.threadId } : {}),
+      ...(state.source ? { source: state.source } : {}),
+      ...(state.issueId ? { issueId: state.issueId } : {}),
+    };
     if (!state.activityDelivered) {
       try {
         await ctx.activity.log({
@@ -464,28 +491,52 @@ async function requireAlignment(ctx: PluginContext, companyId: string, goalId: s
           message: "Alignment interview pending",
           entityType: "goal",
           entityId: goalId,
-          metadata: { event: "alignment.pending", threadId: deliveryThreadId },
+          metadata: activityMetadata,
         });
         state.activityDelivered = true;
         await ctx.state.set(scope, state);
       } catch (error) {
         ctx.logger.warn("Alignment pending activity notification failed", {
-          goalId, threadId: deliveryThreadId, error: error instanceof Error ? error.message : String(error),
+          goalId, ...(state.threadId ? { threadId: state.threadId } : {}),
+          error: error instanceof Error ? error.message : String(error),
         });
       }
     }
     if (!state.eventDelivered) {
       try {
-        await ctx.events.emit("alignment.pending", companyId, { goalId, threadId: deliveryThreadId });
+        await ctx.events.emit("alignment.pending", companyId, notificationPayload);
         state.eventDelivered = true;
         await ctx.state.set(scope, state);
       } catch (error) {
         ctx.logger.warn("Alignment pending event notification failed", {
-          goalId, threadId: deliveryThreadId, error: error instanceof Error ? error.message : String(error),
+          goalId, ...(state.threadId ? { threadId: state.threadId } : {}),
+          error: error instanceof Error ? error.message : String(error),
         });
       }
     }
-    return created;
+    return { ...record, notificationPending: !state.activityDelivered || !state.eventDelivered };
+  });
+}
+
+async function enableGrill(ctx: PluginContext, companyId: string, threadId: string, goalId: string): Promise<ChatThread> {
+  return serializeByKey(`enable-grill:${companyId}:${threadId}`, async () => {
+    const thread = await getThread(ctx, threadId);
+    if (!thread || thread.companyId !== companyId) throw new Error(`Thread not found: ${threadId}`);
+    const goal = await ctx.goals.get(goalId, companyId);
+    if (!goal) throw new Error(`Goal not found: ${goalId}`);
+    if (thread.mode === "grill" && thread.goalId === goalId) {
+      await requireAlignment(ctx, companyId, goalId, { threadId });
+      return thread;
+    }
+    if ((await getMessages(ctx, threadId)).length > 0) {
+      throw new Error("Cannot change Grill-Me mode or goal after a thread has messages");
+    }
+    thread.mode = "grill";
+    thread.goalId = goalId;
+    thread.updatedAt = new Date().toISOString();
+    await saveThread(ctx, thread);
+    await requireAlignment(ctx, companyId, goalId, { threadId });
+    return thread;
   });
 }
 
@@ -604,6 +655,66 @@ const plugin = definePlugin({
       const goalId = typeof params.goalId === "string" ? params.goalId : "";
       if (!companyId || !goalId) return null;
       return getBriefRecord(ctx, companyId, goalId);
+    });
+
+    const trustedCompanyId = (params: Record<string, unknown>, companyId: string | null | undefined) => {
+      if (!isNonBlankString(companyId)) throw new Error("companyId is required from the authenticated company scope");
+      if (params.companyId !== undefined && params.companyId !== companyId) {
+        throw new Error("params companyId must match the authenticated company scope");
+      }
+      return companyId;
+    };
+
+    ctx.actions.register("requireAlignment", async (params: Record<string, unknown>, actionContext) => {
+      const companyId = trustedCompanyId(params, actionContext.companyId);
+      if (!isNonBlankString(params.goalId)) throw new Error("goalId is required");
+      return requireAlignment(ctx, companyId, params.goalId.trim());
+    });
+
+    ctx.actions.register("enableGrill", async (params: Record<string, unknown>, actionContext) => {
+      const companyId = trustedCompanyId(params, actionContext.companyId);
+      if (!isNonBlankString(params.threadId)) throw new Error("threadId is required");
+      if (!isNonBlankString(params.goalId)) throw new Error("goalId is required");
+      return enableGrill(ctx, companyId, params.threadId.trim(), params.goalId.trim());
+    });
+
+    ctx.actions.register("executeCustomCommand", async (params: Record<string, unknown>, actionContext) => {
+      const companyId = trustedCompanyId(params, actionContext.companyId);
+      if (!isNonBlankString(params.name)) throw new Error("Command name is required");
+      const name = normalizeCommandName(params.name);
+      const config = normalizePluginConfig(await ctx.config.get());
+      const command = config.customCommands.find((candidate) => candidate.name === name);
+      if (!command) throw new Error(`Custom command not found: ${name}`);
+      const resolved = resolveCommand(command);
+      if (resolved.kind === "prompt") return resolved;
+      if (resolved.action === "require_alignment") {
+        if (!isNonBlankString(params.goalId)) throw new Error("goalId is required for require_alignment");
+        return requireAlignment(ctx, companyId, params.goalId.trim());
+      }
+      if (!isNonBlankString(params.threadId)) throw new Error("threadId is required for grill");
+      if (!isNonBlankString(params.goalId)) throw new Error("goalId is required for grill");
+      return enableGrill(ctx, companyId, params.threadId.trim(), params.goalId.trim());
+    });
+
+    ctx.events.on("issue.updated", async (event) => {
+      const companyId = event.companyId;
+      const issueId = event.entityId;
+      try {
+        const config = normalizePluginConfig(await ctx.config.get());
+        if (!config.alignmentLabelId || !isNonBlankString(companyId) || !isNonBlankString(issueId)) return;
+        const issue = await ctx.issues.get(issueId, companyId);
+        if (
+          !issue || issue.companyId !== companyId ||
+          !issue.labelIds?.includes(config.alignmentLabelId) || !isNonBlankString(issue.goalId)
+        ) return;
+        await requireAlignment(ctx, companyId, issue.goalId, { source: "label", issueId });
+      } catch (error) {
+        ctx.logger.warn("Alignment label trigger failed", {
+          ...(isNonBlankString(companyId) ? { companyId } : {}),
+          ...(isNonBlankString(issueId) ? { issueId } : {}),
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
     });
 
     const briefStatusTool = manifest.tools?.find((tool) => tool.name === "check_brief_status");
@@ -743,7 +854,7 @@ const plugin = definePlugin({
       await saveThreadList(ctx, companyId, ids);
 
       if (mode === "grill" && goalId) {
-        await requireAlignment(ctx, companyId, goalId, thread.id);
+        await requireAlignment(ctx, companyId, goalId, { threadId: thread.id });
       }
 
       return thread;
