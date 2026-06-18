@@ -109,6 +109,37 @@ describe("locked brief Markdown", () => {
     expect(result).toBe(`${description}\n\n${expectedSection}`);
   });
 
+  it.each([
+    [
+      "duplicate starts",
+      `User content\n${LOCKED_BRIEF_START}\nfirst\n${LOCKED_BRIEF_START}\nsecond\n${LOCKED_BRIEF_END}`,
+    ],
+    [
+      "duplicate ends",
+      `User content\n${LOCKED_BRIEF_START}\ngenerated\n${LOCKED_BRIEF_END}\nstray\n${LOCKED_BRIEF_END}`,
+    ],
+    [
+      "nested markers",
+      `${LOCKED_BRIEF_START}\nouter\n${LOCKED_BRIEF_START}\ninner\n${LOCKED_BRIEF_END}\nouter\n${LOCKED_BRIEF_END}`,
+    ],
+    [
+      "a reversed pair",
+      `User content\n${LOCKED_BRIEF_END}\nmiddle\n${LOCKED_BRIEF_START}\nmore user content`,
+    ],
+    [
+      "a stray end before an otherwise complete pair",
+      `${LOCKED_BRIEF_END}\nUser content\n${LOCKED_BRIEF_START}\nold generated text\n${LOCKED_BRIEF_END}`,
+    ],
+    [
+      "a stray start after an otherwise complete pair",
+      `${LOCKED_BRIEF_START}\nold generated text\n${LOCKED_BRIEF_END}\nUser content\n${LOCKED_BRIEF_START}`,
+    ],
+  ])("preserves all content for malformed marker state: %s", (_name, description) => {
+    expect(upsertLockedBriefSection(description, makeBrief())).toBe(
+      `${description}\n\n${expectedSection}`,
+    );
+  });
+
   it("replaces repeatedly without adding another complete marker pair", () => {
     const first = upsertLockedBriefSection("User content", makeBrief());
     const updated = makeBrief({ why: "Align everyone on the revised goal." });

@@ -50,12 +50,11 @@ export function upsertLockedBriefSection(
   const current = description ?? "";
   const section = formatLockedBrief(brief);
   const startIndex = current.indexOf(LOCKED_BRIEF_START);
-  const endIndex =
-    startIndex === -1
-      ? -1
-      : current.indexOf(LOCKED_BRIEF_END, startIndex + LOCKED_BRIEF_START.length);
+  const endIndex = current.indexOf(LOCKED_BRIEF_END);
+  const startCount = current.split(LOCKED_BRIEF_START).length - 1;
+  const endCount = current.split(LOCKED_BRIEF_END).length - 1;
 
-  if (startIndex !== -1 && endIndex !== -1) {
+  if (startCount === 1 && endCount === 1 && startIndex < endIndex) {
     return (
       current.slice(0, startIndex) +
       section +
