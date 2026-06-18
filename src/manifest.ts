@@ -28,6 +28,13 @@ const manifest: PaperclipPluginManifestV1 = {
     "plugin.state.write",
     // Activity logging
     "activity.log.write",
+    // Planning coordination
+    "events.subscribe",
+    "events.emit",
+    "goals.read",
+    "goals.update",
+    "issues.read",
+    "agent.tools.register",
   ],
   entrypoints: {
     worker: "./dist/worker.js",
@@ -51,8 +58,57 @@ const manifest: PaperclipPluginManifestV1 = {
         description: "Custom system prompt appended to all chat sessions (optional)",
         default: "",
       },
+      planningAgentId: {
+        type: "string",
+        title: "Planning Agent ID",
+        description: "Exact agent ID to use for planning when available",
+        default: "",
+      },
+      planningAgentRole: {
+        type: "string",
+        title: "Planning Agent Role",
+        description: "Agent role to use for planning when available",
+        default: "",
+      },
+      alignmentLabelId: {
+        type: "string",
+        title: "Alignment Label ID",
+        description: "Issue label ID used to mark alignment requirements",
+        default: "",
+      },
+      customCommands: {
+        type: "array",
+        title: "Custom Commands",
+        description: "Additional slash commands available in chat.",
+        default: [],
+        items: {
+          type: "object",
+          properties: {
+            name: { type: "string" },
+            description: { type: "string" },
+            type: { type: "string", enum: ["prompt", "action"] },
+            value: { type: "string" },
+          },
+          required: ["name", "description", "type", "value"],
+          additionalProperties: false,
+        },
+      },
     },
   },
+
+  tools: [
+    {
+      name: "check_brief_status",
+      displayName: "Check Brief Status",
+      description: "Check whether a goal has an aligned and locked planning brief.",
+      parametersSchema: {
+        type: "object",
+        properties: { goalId: { type: "string" } },
+        required: ["goalId"],
+        additionalProperties: false,
+      },
+    },
+  ],
 
   launchers: [
     {
