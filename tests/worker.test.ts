@@ -435,12 +435,24 @@ describe("worker Grill-Me integration", () => {
     expect((await harness.getData<ChatThread[]>("threads", { companyId })).find((item) => item.id === succeeded.id)?.status).toBe("idle");
   });
 
-  it("marks a timed-out response as error and closes the stream", async () => {
+  it("times out by closing the session and ignores late callbacks", async () => {
     const thread = await createThread(harness);
     const closed: string[] = [];
+    const closedSessions: string[] = [];
+    const emitted: unknown[] = [];
     const originalClose = harness.ctx.streams.close.bind(harness.ctx.streams);
+    const originalSessionClose = harness.ctx.agents.sessions.close.bind(harness.ctx.agents.sessions);
     harness.ctx.streams.close = (channel) => { closed.push(channel); originalClose(channel); };
-    harness.ctx.agents.sessions.sendMessage = async () => ({ runId: "stalled-run" });
+    harness.ctx.streams.emit = (_channel, event) => { emitted.push(event); };
+    harness.ctx.agents.sessions.close = async (sessionId, cid) => {
+      closedSessions.push(sessionId);
+      return originalSessionClose(sessionId, cid);
+    };
+    let lateEvent: ((event: Parameters<NonNullable<Parameters<typeof harness.ctx.agents.sessions.sendMessage>[2]["onEvent"]>>[0]) => void) | undefined;
+    harness.ctx.agents.sessions.sendMessage = async (_sessionId, _cid, opts) => {
+      lateEvent = opts.onEvent;
+      return { runId: "stalled-run" };
+    };
     const originalSetTimeout = globalThis.setTimeout;
     globalThis.setTimeout = ((callback: TimerHandler, delay?: number, ...args: unknown[]) =>
       originalSetTimeout(callback, delay === 5 * 60 * 1000 ? 0 : delay, ...args)) as typeof setTimeout;
@@ -450,8 +462,64 @@ describe("worker Grill-Me integration", () => {
     } finally {
       globalThis.setTimeout = originalSetTimeout;
     }
-    expect((await harness.getData<ChatThread[]>("threads", { companyId })).find((item) => item.id === thread.id)?.status).toBe("error");
+    const timedOut = (await harness.getData<ChatThread[]>("threads", { companyId })).find((item) => item.id === thread.id);
+    expect(timedOut).toMatchObject({ status: "error", sessionId: null });
+    expect(closedSessions).toHaveLength(1);
     expect(closed).toContain(`chat:${thread.id}`);
+    const emittedBeforeLateEvents = emitted.length;
+    lateEvent?.({ sessionId: closedSessions[0]!, eventType: "chunk", stream: "stdout", message: `${JSON.stringify({
+      type: "assistant", message: { content: [{ type: "text", text: "too late" }] },
+    })}\n` });
+    lateEvent?.({ sessionId: closedSessions[0]!, eventType: "done" });
+    expect(emitted).toHaveLength(emittedBeforeLateEvents);
+    expect((await harness.getData<ChatMessage[]>("messages", { threadId: thread.id })).some((item) => item.role === "assistant")).toBe(false);
+    expect((await harness.getData<ChatThread[]>("threads", { companyId })).find((item) => item.id === thread.id)).toMatchObject({
+      status: "error", sessionId: null,
+    });
+  });
+
+  it("coordinates stop completion and ignores stale callbacks before a new send", async () => {
+    const thread = await createThread(harness);
+    const callbacks: Array<NonNullable<Parameters<typeof harness.ctx.agents.sessions.sendMessage>[2]["onEvent"]>> = [];
+    harness.ctx.agents.sessions.sendMessage = async (_sessionId, _cid, opts) => {
+      callbacks.push(opts.onEvent!);
+      return { runId: `run-${callbacks.length}` };
+    };
+    let releaseClose!: () => void;
+    const closeGate = new Promise<void>((resolve) => { releaseClose = resolve; });
+    let closeStarted!: () => void;
+    const closeWasStarted = new Promise<void>((resolve) => { closeStarted = resolve; });
+    harness.ctx.agents.sessions.close = async () => {
+      closeStarted();
+      await closeGate;
+    };
+
+    const original = harness.performAction("sendMessage", { companyId, threadId: thread.id, message: "first" });
+    const oldSessionId = await waitForSession(harness, thread.id);
+    const stop = harness.performAction<{ ok: boolean; stopped: boolean }>("stopThread", { companyId, threadId: thread.id });
+    await closeWasStarted;
+    await expect(harness.performAction("sendMessage", { companyId, threadId: thread.id, message: "too soon" }))
+      .rejects.toThrow("Thread is already running");
+    releaseClose();
+
+    await expect(original).rejects.toThrow("Chat response cancelled");
+    await expect(stop).resolves.toEqual({ ok: true, stopped: true });
+    expect((await harness.getData<ChatThread[]>("threads", { companyId })).find((item) => item.id === thread.id)).toMatchObject({
+      status: "idle", sessionId: null,
+    });
+
+    const next = harness.performAction("sendMessage", { companyId, threadId: thread.id, message: "second" });
+    const newSessionId = await waitForSession(harness, thread.id);
+    expect(newSessionId).not.toBe(oldSessionId);
+    callbacks[0]?.({ sessionId: oldSessionId, eventType: "chunk", stream: "stdout", message: `${JSON.stringify({
+      type: "assistant", message: { content: [{ type: "text", text: "stale" }] },
+    })}\n` });
+    callbacks[0]?.({ sessionId: oldSessionId, eventType: "done" });
+    expect((await harness.getData<ChatThread[]>("threads", { companyId })).find((item) => item.id === thread.id)?.status).toBe("running");
+    callbacks[1]?.({ sessionId: newSessionId, eventType: "done" });
+    await next;
+    expect((await harness.getData<ChatMessage[]>("messages", { threadId: thread.id })).some((item) => item.content === "stale")).toBe(false);
+    expect((await harness.getData<ChatThread[]>("threads", { companyId })).find((item) => item.id === thread.id)?.status).toBe("idle");
   });
 
   it("deduplicates repeated notifications for the same thread and layer", async () => {

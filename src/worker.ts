@@ -16,6 +16,55 @@ import { resolveCommand, type CustomSlashCommand } from "./commands.js";
 const PLUGIN_NAME = "paperclip-chat";
 const keyedSerialTails = new Map<string, Promise<void>>();
 
+interface ActiveRunControl {
+  token: symbol;
+  cancelled: boolean;
+  stopped: boolean;
+  acceptingEvents: boolean;
+  rejectRun: ((error: Error) => void) | null;
+  completion: Promise<void>;
+  resolveCompletion: () => void;
+  closingSessions: Set<string>;
+}
+
+const activeRuns = new Map<string, ActiveRunControl>();
+
+function activeRunKey(companyId: string, threadId: string) {
+  return `${companyId}:${threadId}`;
+}
+
+function createRunControl(): ActiveRunControl {
+  let resolveCompletion!: () => void;
+  const completion = new Promise<void>((resolve) => { resolveCompletion = resolve; });
+  return {
+    token: Symbol("chat-run"), cancelled: false, stopped: false, acceptingEvents: true, rejectRun: null,
+    completion, resolveCompletion, closingSessions: new Set<string>(),
+  };
+}
+
+function cancelRun(control: ActiveRunControl) {
+  control.stopped = true;
+  if (control.cancelled) return;
+  control.cancelled = true;
+  control.acceptingEvents = false;
+  control.rejectRun?.(new Error("Chat response cancelled"));
+}
+
+function isCurrentRun(runKey: string, control: ActiveRunControl) {
+  return activeRuns.get(runKey)?.token === control.token && !control.cancelled && control.acceptingEvents;
+}
+
+async function closeSessionOnce(
+  ctx: PluginContext,
+  control: ActiveRunControl,
+  sessionId: string,
+  companyId: string,
+) {
+  if (control.closingSessions.has(sessionId)) return;
+  control.closingSessions.add(sessionId);
+  await ctx.agents.sessions.close(sessionId, companyId);
+}
+
 async function serializeByKey<T>(key: string, operation: () => Promise<T>): Promise<T> {
   const previous = keyedSerialTails.get(key) ?? Promise.resolve();
   let release!: () => void;
@@ -580,7 +629,8 @@ const plugin = definePlugin({
       // This keyed lock serializes admission within one worker process. Keep it
       // short: atomically reload/check/mark and persist the accepted message,
       // but never hold it while the agent run is in flight.
-      const thread = await serializeByKey(`send:${companyId}:${threadId}`, async () => {
+      const runKey = activeRunKey(companyId, threadId);
+      const admitted = await serializeByKey(`send:${companyId}:${threadId}`, async () => {
         const current = await getThread(ctx, threadId);
         if (!current || current.companyId !== companyId) throw new Error("Thread not found");
         if (current.status === "running") throw new Error("Thread is already running");
@@ -599,9 +649,18 @@ const plugin = definePlugin({
             : message;
           current.title = shortTitle.split("\n")[0] ?? shortTitle;
         }
-        await saveThread(ctx, current);
-        return current;
+        const control = createRunControl();
+        activeRuns.set(runKey, control);
+        try {
+          await saveThread(ctx, current);
+        } catch (error) {
+          if (activeRuns.get(runKey)?.token === control.token) activeRuns.delete(runKey);
+          control.resolveCompletion();
+          throw error;
+        }
+        return { thread: current, control };
       });
+      const { thread, control } = admitted;
 
       const streamChannel = `chat:${threadId}`;
       let streamOpened = false;
@@ -628,6 +687,7 @@ const plugin = definePlugin({
         thread.sessionId = sessionId;
         await saveThread(ctx, thread);
       }
+      if (control.cancelled) throw new Error("Chat response cancelled");
 
       // Build agent context for the first message so the copilot knows about
       // available agents and can reference them for handoff.
@@ -665,11 +725,23 @@ const plugin = definePlugin({
 
       await new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => {
+          control.cancelled = true;
+          control.acceptingEvents = false;
           reject(new Error("Chat response timed out"));
         }, RUN_TIMEOUT_MS);
+        control.rejectRun = (error) => {
+          clearTimeout(timer);
+          reject(error);
+        };
+        if (control.cancelled) {
+          clearTimeout(timer);
+          reject(new Error("Chat response cancelled"));
+          return;
+        }
 
         // Helper to process parsed stream events
         const handleParsedEvent = (chatEvent: ChatStreamEvent) => {
+          if (!isCurrentRun(runKey, control)) return;
           // Accumulate for persistence
           if (chatEvent.type === "text" && chatEvent.text) {
             fullResponse += chatEvent.text;
@@ -717,6 +789,9 @@ const plugin = definePlugin({
 
           // Push event to UI via SSE stream in real-time
           ctx.streams.emit(streamChannel, chatEvent);
+          if (chatEvent.type === "result" || chatEvent.type === "error") {
+            control.acceptingEvents = false;
+          }
         };
 
         // Parse raw stdout chunks (Claude stream-json format) into events
@@ -726,6 +801,7 @@ const plugin = definePlugin({
           prompt: enrichedMessage,
           reason: "Chat plugin: user message",
           onEvent: (event: AgentSessionEvent) => {
+            if (!isCurrentRun(runKey, control)) return;
             // The host forwards raw stdout/stderr chunks as "chunk" events.
             // For stdout chunks, parse the Claude stream-json format.
             if (event.eventType === "chunk") {
@@ -758,8 +834,9 @@ const plugin = definePlugin({
             }
           },
         }).then((result) => {
-          runId = result.runId;
+          if (activeRuns.get(runKey)?.token === control.token && !control.stopped) runId = result.runId;
         }).catch((err) => {
+          control.acceptingEvents = false;
           clearTimeout(timer);
           reject(err);
         });
@@ -825,10 +902,24 @@ const plugin = definePlugin({
 
       return { ok: true, runId };
       } catch (error) {
-        thread.status = "error";
-        thread.updatedAt = new Date().toISOString();
-        await saveThread(ctx, thread);
-        if (streamOpened) {
+        control.rejectRun = null;
+        if (thread.sessionId) {
+          try {
+            await closeSessionOnce(ctx, control, thread.sessionId, companyId);
+          } catch (closeError) {
+            ctx.logger.warn("Failed to close chat session during cleanup", {
+              threadId, sessionId: thread.sessionId,
+              error: closeError instanceof Error ? closeError.message : String(closeError),
+            });
+          }
+          thread.sessionId = null;
+        }
+        if (!control.stopped) {
+          thread.status = "error";
+          thread.updatedAt = new Date().toISOString();
+          await saveThread(ctx, thread);
+        }
+        if (streamOpened && !control.stopped) {
           ctx.streams.emit(streamChannel, {
             type: "error",
             text: error instanceof Error ? error.message : String(error),
@@ -837,6 +928,10 @@ const plugin = definePlugin({
         throw error;
       } finally {
         if (streamOpened) ctx.streams.close(streamChannel);
+        control.acceptingEvents = false;
+        control.rejectRun = null;
+        if (activeRuns.get(runKey)?.token === control.token) activeRuns.delete(runKey);
+        control.resolveCompletion();
       }
     });
 
@@ -846,14 +941,31 @@ const plugin = definePlugin({
       const companyId = params.companyId as string;
       if (!threadId || !companyId) throw new Error("threadId and companyId required");
 
-      const thread = await getThread(ctx, threadId);
-      if (!thread || !thread.sessionId) return { ok: true, stopped: false };
+      const admitted = await serializeByKey(`send:${companyId}:${threadId}`, async () => {
+        const thread = await getThread(ctx, threadId);
+        if (!thread || thread.companyId !== companyId) return null;
+        const control = activeRuns.get(activeRunKey(companyId, threadId)) ?? null;
+        if (control) cancelRun(control);
+        return { thread, control };
+      });
+      if (!admitted || (!admitted.control && !admitted.thread.sessionId)) {
+        return { ok: true, stopped: false };
+      }
 
-      await ctx.agents.sessions.close(thread.sessionId, companyId);
-      thread.status = "idle";
-      thread.sessionId = null; // Force new session on next message
-      thread.updatedAt = new Date().toISOString();
-      await saveThread(ctx, thread);
+      const { thread, control } = admitted;
+      if (thread.sessionId) {
+        if (control) await closeSessionOnce(ctx, control, thread.sessionId, companyId);
+        else await ctx.agents.sessions.close(thread.sessionId, companyId);
+      }
+      if (control) await control.completion;
+
+      const latest = await getThread(ctx, threadId);
+      if (latest) {
+        latest.status = "idle";
+        latest.sessionId = null; // Force a new generation and session on the next message.
+        latest.updatedAt = new Date().toISOString();
+        await saveThread(ctx, latest);
+      }
 
       return { ok: true, stopped: true };
     });
