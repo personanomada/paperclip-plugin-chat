@@ -91,6 +91,14 @@ function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every(isNonEmptyString);
 }
 
+function hasExactKeys(
+  value: Record<string, unknown>,
+  expected: readonly string[],
+): boolean {
+  const keys = Object.keys(value);
+  return keys.length === expected.length && keys.every((key) => expected.includes(key));
+}
+
 function isQuestion(value: unknown): value is GrillQuestion {
   if (!isRecord(value)) return false;
 
@@ -106,10 +114,23 @@ function isQuestion(value: unknown): value is GrillQuestion {
   }
 
   if (kind === "single_choice" || kind === "multi_choice") {
-    return isStringArray(options) && options.length > 0;
+    return (
+      hasExactKeys(value, [
+        "id",
+        "question",
+        "recommendation",
+        "kind",
+        "options",
+      ]) &&
+      isStringArray(options) &&
+      options.length > 0
+    );
   }
 
-  return options === undefined || isStringArray(options);
+  return (
+    options === undefined &&
+    hasExactKeys(value, ["id", "question", "recommendation", "kind"])
+  );
 }
 
 function isQuestionBatch(value: unknown): value is GrillQuestionBatch {
@@ -118,6 +139,13 @@ function isQuestionBatch(value: unknown): value is GrillQuestionBatch {
   const { layer, rationale, questions, layers_remaining_estimate: remaining } =
     value;
   if (
+    !hasExactKeys(value, [
+      "type",
+      "layer",
+      "rationale",
+      "questions",
+      "layers_remaining_estimate",
+    ]) ||
     !Number.isInteger(layer) ||
     (layer as number) <= 0 ||
     !isNonEmptyString(rationale) ||
@@ -137,6 +165,7 @@ function isQuestionBatch(value: unknown): value is GrillQuestionBatch {
 function isBriefDecision(value: unknown): value is GrillBriefDecision {
   return (
     isRecord(value) &&
+    hasExactKeys(value, ["question", "decision", "rationale"]) &&
     isNonEmptyString(value.question) &&
     isNonEmptyString(value.decision) &&
     isNonEmptyString(value.rationale)
@@ -146,6 +175,16 @@ function isBriefDecision(value: unknown): value is GrillBriefDecision {
 function isBrief(value: unknown): value is GrillBrief {
   return (
     isRecord(value) &&
+    hasExactKeys(value, [
+      "type",
+      "goal_id",
+      "why",
+      "what",
+      "constraints",
+      "decisions",
+      "open_questions",
+      "out_of_scope",
+    ]) &&
     value.type === "grill_brief" &&
     isNonEmptyString(value.goal_id) &&
     isNonEmptyString(value.why) &&
@@ -160,9 +199,10 @@ function isBrief(value: unknown): value is GrillBrief {
 
 export function parseGrillPayloads(text: string): GrillPayload[] {
   const payloads: GrillPayload[] = [];
-  const fencedJson = /```json\s*\r?\n([\s\S]*?)```/g;
+  const normalizedText = text.replace(/\r\n/g, "\n");
+  const fencedJson = /^[\t ]*```json[\t ]*\n([\s\S]*?)\n[\t ]*```[\t ]*$/gm;
 
-  for (const match of text.matchAll(fencedJson)) {
+  for (const match of normalizedText.matchAll(fencedJson)) {
     try {
       const value: unknown = JSON.parse(match[1]);
       if (isQuestionBatch(value) || isBrief(value)) payloads.push(value);

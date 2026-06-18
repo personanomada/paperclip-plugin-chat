@@ -93,6 +93,21 @@ describe("Grill-Me protocol", () => {
     },
   );
 
+  it("rejects free_text questions with options", () => {
+    const freeTextWithOptions = {
+      ...questionBatch,
+      questions: [
+        {
+          ...questionBatch.questions[0],
+          kind: "free_text",
+          options: ["Unexpected choice"],
+        },
+      ],
+    };
+
+    expect(parseGrillPayloads(fenced(freeTextWithOptions))).toEqual([]);
+  });
+
   it("rejects unsupported question kinds", () => {
     const unsupported = {
       ...questionBatch,
@@ -112,6 +127,40 @@ describe("Grill-Me protocol", () => {
     expect(
       parseGrillPayloads(`${unknown}\n${fenced(questionBatch)}\n${fenced(brief)}`),
     ).toEqual([questionBatch, brief]);
+  });
+
+  it.each([
+    ["question batch", { ...questionBatch, unexpected: true }],
+    [
+      "question",
+      {
+        ...questionBatch,
+        questions: [{ ...questionBatch.questions[0], unexpected: true }],
+      },
+    ],
+    ["brief", { ...brief, unexpected: true }],
+    [
+      "brief decision",
+      {
+        ...brief,
+        decisions: [{ ...brief.decisions[0], unexpected: true }],
+      },
+    ],
+  ])("rejects unknown properties on a %s", (_description, payload) => {
+    expect(parseGrillPayloads(fenced(payload))).toEqual([]);
+  });
+
+  it.each([
+    ["opening", `Prefix ${fenced(questionBatch)}`],
+    ["closing", `${fenced(questionBatch)} suffix`],
+  ])("ignores JSON fences whose %s fence is embedded mid-line", (_kind, text) => {
+    expect(parseGrillPayloads(text)).toEqual([]);
+  });
+
+  it("accepts fences on whitespace-only lines with CRLF endings", () => {
+    const text = ` \t\`\`\`json \t\r\n${JSON.stringify(questionBatch)}\r\n \t\`\`\` \t`;
+
+    expect(parseGrillPayloads(text)).toEqual([questionBatch]);
   });
 
   it("builds one complete grill_answers payload", () => {
