@@ -24,7 +24,7 @@ interface ActiveRunControl {
   rejectRun: ((error: Error) => void) | null;
   completion: Promise<void>;
   resolveCompletion: () => void;
-  closingSessions: Set<string>;
+  closingSessions: Map<string, Promise<void>>;
 }
 
 const activeRuns = new Map<string, ActiveRunControl>();
@@ -38,7 +38,7 @@ function createRunControl(): ActiveRunControl {
   const completion = new Promise<void>((resolve) => { resolveCompletion = resolve; });
   return {
     token: Symbol("chat-run"), cancelled: false, stopped: false, acceptingEvents: true, rejectRun: null,
-    completion, resolveCompletion, closingSessions: new Set<string>(),
+    completion, resolveCompletion, closingSessions: new Map<string, Promise<void>>(),
   };
 }
 
@@ -60,9 +60,18 @@ async function closeSessionOnce(
   sessionId: string,
   companyId: string,
 ) {
-  if (control.closingSessions.has(sessionId)) return;
-  control.closingSessions.add(sessionId);
-  await ctx.agents.sessions.close(sessionId, companyId);
+  let closing = control.closingSessions.get(sessionId);
+  if (!closing) {
+    closing = Promise.resolve().then(() => ctx.agents.sessions.close(sessionId, companyId));
+    control.closingSessions.set(sessionId, closing);
+  }
+  try {
+    await closing;
+  } finally {
+    if (control.closingSessions.get(sessionId) === closing) {
+      control.closingSessions.delete(sessionId);
+    }
+  }
 }
 
 async function serializeByKey<T>(key: string, operation: () => Promise<T>): Promise<T> {
@@ -927,11 +936,19 @@ const plugin = definePlugin({
         }
         throw error;
       } finally {
-        if (streamOpened) ctx.streams.close(streamChannel);
-        control.acceptingEvents = false;
-        control.rejectRun = null;
-        if (activeRuns.get(runKey)?.token === control.token) activeRuns.delete(runKey);
-        control.resolveCompletion();
+        try {
+          if (streamOpened) ctx.streams.close(streamChannel);
+        } catch (closeError) {
+          ctx.logger.warn("Failed to close chat stream", {
+            threadId, streamChannel,
+            error: closeError instanceof Error ? closeError.message : String(closeError),
+          });
+        } finally {
+          control.acceptingEvents = false;
+          control.rejectRun = null;
+          if (activeRuns.get(runKey)?.token === control.token) activeRuns.delete(runKey);
+          control.resolveCompletion();
+        }
       }
     });
 
@@ -953,19 +970,26 @@ const plugin = definePlugin({
       }
 
       const { thread, control } = admitted;
-      if (thread.sessionId) {
-        if (control) await closeSessionOnce(ctx, control, thread.sessionId, companyId);
-        else await ctx.agents.sessions.close(thread.sessionId, companyId);
+      let closeError: unknown;
+      try {
+        if (thread.sessionId) {
+          if (control) await closeSessionOnce(ctx, control, thread.sessionId, companyId);
+          else await ctx.agents.sessions.close(thread.sessionId, companyId);
+        }
+      } catch (error) {
+        closeError = error;
+      } finally {
+        if (control) await control.completion;
       }
-      if (control) await control.completion;
 
       const latest = await getThread(ctx, threadId);
       if (latest) {
-        latest.status = "idle";
+        latest.status = closeError ? "error" : "idle";
         latest.sessionId = null; // Force a new generation and session on the next message.
         latest.updatedAt = new Date().toISOString();
         await saveThread(ctx, latest);
       }
+      if (closeError) throw closeError;
 
       return { ok: true, stopped: true };
     });

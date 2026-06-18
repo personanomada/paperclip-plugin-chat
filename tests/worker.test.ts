@@ -522,6 +522,58 @@ describe("worker Grill-Me integration", () => {
     expect((await harness.getData<ChatThread[]>("threads", { companyId })).find((item) => item.id === thread.id)?.status).toBe("idle");
   });
 
+  it("recovers the thread and active lifecycle when session close fails during stop", async () => {
+    const thread = await createThread(harness);
+    const callbacks: Array<NonNullable<Parameters<typeof harness.ctx.agents.sessions.sendMessage>[2]["onEvent"]>> = [];
+    harness.ctx.agents.sessions.sendMessage = async (_sessionId, _cid, opts) => {
+      callbacks.push(opts.onEvent!);
+      return { runId: `run-${callbacks.length}` };
+    };
+    let closeAttempts = 0;
+    harness.ctx.agents.sessions.close = async () => {
+      closeAttempts += 1;
+      throw new Error("close unavailable");
+    };
+
+    const original = harness.performAction("sendMessage", { companyId, threadId: thread.id, message: "first" });
+    await waitForSession(harness, thread.id);
+    const stop = harness.performAction("stopThread", { companyId, threadId: thread.id });
+    await expect(original).rejects.toThrow("Chat response cancelled");
+    await expect(stop).rejects.toThrow("close unavailable");
+    expect(closeAttempts).toBeGreaterThan(0);
+    expect((await harness.getData<ChatThread[]>("threads", { companyId })).find((item) => item.id === thread.id)).toMatchObject({
+      status: "error", sessionId: null,
+    });
+
+    const later = harness.performAction("sendMessage", { companyId, threadId: thread.id, message: "later" });
+    const laterSession = await waitForSession(harness, thread.id);
+    callbacks[1]?.({ sessionId: laterSession, eventType: "done" });
+    await expect(later).resolves.toMatchObject({ ok: true });
+  });
+
+  it("settles the active lifecycle when stream close throws", async () => {
+    const thread = await createThread(harness);
+    const originalStreamClose = harness.ctx.streams.close.bind(harness.ctx.streams);
+    let throwOnClose = true;
+    harness.ctx.streams.close = (channel) => {
+      originalStreamClose(channel);
+      if (throwOnClose) throw new Error("stream close unavailable");
+    };
+
+    const action = harness.performAction("sendMessage", { companyId, threadId: thread.id, message: "Hello" });
+    const sessionId = await waitForSession(harness, thread.id);
+    harness.simulateSessionEvent(sessionId, { eventType: "done" });
+    await expect(action).resolves.toMatchObject({ ok: true });
+    expect((await harness.getData<ChatThread[]>("threads", { companyId })).find((item) => item.id === thread.id)?.status).not.toBe("running");
+
+    throwOnClose = false;
+    const stop = harness.performAction("stopThread", { companyId, threadId: thread.id });
+    await expect(Promise.race([
+      stop,
+      new Promise((_, reject) => setTimeout(() => reject(new Error("stop lifecycle did not settle")), 100)),
+    ])).resolves.toMatchObject({ ok: true });
+  });
+
   it("deduplicates repeated notifications for the same thread and layer", async () => {
     const thread = await createThread(harness, "grill", goalId);
     await completeMessage(harness, thread, "prime response");
