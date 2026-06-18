@@ -1,0 +1,186 @@
+export type GrillQuestionKind =
+  | "single_choice"
+  | "multi_choice"
+  | "free_text";
+
+export interface GrillQuestion {
+  id: string;
+  question: string;
+  recommendation: string;
+  kind: GrillQuestionKind;
+  options?: string[];
+}
+
+export interface GrillQuestionBatch {
+  type: "grill_questions";
+  layer: number;
+  rationale: string;
+  questions: GrillQuestion[];
+  layers_remaining_estimate: number;
+}
+
+export interface GrillAnswer {
+  id: string;
+  answer: string | string[];
+  note?: string;
+}
+
+export interface GrillAnswers {
+  type: "grill_answers";
+  layer: number;
+  answers: GrillAnswer[];
+}
+
+export interface GrillBriefDecision {
+  question: string;
+  decision: string;
+  rationale: string;
+}
+
+export interface GrillBrief {
+  type: "grill_brief";
+  goal_id: string;
+  why: string;
+  what: string;
+  constraints: string[];
+  decisions: GrillBriefDecision[];
+  open_questions: string[];
+  out_of_scope: string[];
+}
+
+export type GrillPayload = GrillQuestionBatch | GrillBrief;
+
+export const GRILL_PROMPT = `You are running an alignment session. Interview the human relentlessly about
+every aspect of this plan until you reach shared understanding. Walk down each
+branch of the design decision tree, resolving dependencies between decisions.
+
+Batch your questions by dependency layer. Ask every *independent* question for
+the current layer together in one batch. Do not ask a dependent question until
+the answers it depends on are resolved. Do not ask strictly one at a time.
+
+For every question, provide your recommended answer. If a question can be
+answered by exploring the codebase, explore the codebase and answer it yourself
+instead of asking.
+
+If an approach looks wrong, say so clearly with specific reasons. Keep pushing
+as long as you have a valid technical, product, or strategic concern. Concede
+only when the human explicitly overrules you. Do not be contrarian for its own
+sake.
+
+Emit questions ONLY as a fenced json block of type \`grill_questions\` using the
+agreed schema. When you have reached shared understanding, stop interviewing
+and emit a single fenced json block of type \`grill_brief\` summarizing the
+agreed contract: why, what, constraints, decisions with rationale, open
+questions, and out of scope. Do not emit any other JSON types.`;
+
+const QUESTION_KINDS = new Set<GrillQuestionKind>([
+  "single_choice",
+  "multi_choice",
+  "free_text",
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(isNonEmptyString);
+}
+
+function isQuestion(value: unknown): value is GrillQuestion {
+  if (!isRecord(value)) return false;
+
+  const { id, question, recommendation, kind, options } = value;
+  if (
+    !isNonEmptyString(id) ||
+    !isNonEmptyString(question) ||
+    !isNonEmptyString(recommendation) ||
+    !isNonEmptyString(kind) ||
+    !QUESTION_KINDS.has(kind as GrillQuestionKind)
+  ) {
+    return false;
+  }
+
+  if (kind === "single_choice" || kind === "multi_choice") {
+    return isStringArray(options) && options.length > 0;
+  }
+
+  return options === undefined || isStringArray(options);
+}
+
+function isQuestionBatch(value: unknown): value is GrillQuestionBatch {
+  if (!isRecord(value) || value.type !== "grill_questions") return false;
+
+  const { layer, rationale, questions, layers_remaining_estimate: remaining } =
+    value;
+  if (
+    !Number.isInteger(layer) ||
+    (layer as number) <= 0 ||
+    !isNonEmptyString(rationale) ||
+    !Array.isArray(questions) ||
+    questions.length === 0 ||
+    !questions.every(isQuestion) ||
+    !Number.isInteger(remaining) ||
+    (remaining as number) < 0
+  ) {
+    return false;
+  }
+
+  const ids = questions.map((question) => question.id);
+  return new Set(ids).size === ids.length;
+}
+
+function isBriefDecision(value: unknown): value is GrillBriefDecision {
+  return (
+    isRecord(value) &&
+    isNonEmptyString(value.question) &&
+    isNonEmptyString(value.decision) &&
+    isNonEmptyString(value.rationale)
+  );
+}
+
+function isBrief(value: unknown): value is GrillBrief {
+  return (
+    isRecord(value) &&
+    value.type === "grill_brief" &&
+    isNonEmptyString(value.goal_id) &&
+    isNonEmptyString(value.why) &&
+    isNonEmptyString(value.what) &&
+    isStringArray(value.constraints) &&
+    Array.isArray(value.decisions) &&
+    value.decisions.every(isBriefDecision) &&
+    isStringArray(value.open_questions) &&
+    isStringArray(value.out_of_scope)
+  );
+}
+
+export function parseGrillPayloads(text: string): GrillPayload[] {
+  const payloads: GrillPayload[] = [];
+  const fencedJson = /```json\s*\r?\n([\s\S]*?)```/g;
+
+  for (const match of text.matchAll(fencedJson)) {
+    try {
+      const value: unknown = JSON.parse(match[1]);
+      if (isQuestionBatch(value) || isBrief(value)) payloads.push(value);
+    } catch {
+      // Malformed protocol blocks remain ordinary assistant text.
+    }
+  }
+
+  return payloads;
+}
+
+export function buildGrillAnswers(
+  layer: number,
+  answers: GrillAnswer[],
+): GrillAnswers {
+  return { type: "grill_answers", layer, answers };
+}
+
+export function prependGrillPrompt(message: string, goalId: string): string {
+  return `${GRILL_PROMPT}\n\nBound goal ID: ${goalId}\n\nHuman message:\n${message}`;
+}

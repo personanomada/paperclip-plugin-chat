@@ -1,0 +1,146 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  GRILL_PROMPT,
+  buildGrillAnswers,
+  parseGrillPayloads,
+  prependGrillPrompt,
+} from "../src/grill-protocol.js";
+
+function fenced(payload: unknown): string {
+  return `\`\`\`json\n${JSON.stringify(payload)}\n\`\`\``;
+}
+
+const questionBatch = {
+  type: "grill_questions",
+  layer: 1,
+  rationale: "Resolve the release strategy first.",
+  questions: [
+    {
+      id: "release",
+      question: "Which release strategy should we use?",
+      recommendation: "Use a staged rollout.",
+      kind: "single_choice",
+      options: ["Staged rollout", "Immediate rollout"],
+    },
+  ],
+  layers_remaining_estimate: 2,
+};
+
+const brief = {
+  type: "grill_brief",
+  goal_id: "goal-1",
+  why: "Reduce release risk.",
+  what: "Ship the feature through a staged rollout.",
+  constraints: ["No downtime"],
+  decisions: [
+    {
+      question: "How should we release?",
+      decision: "Use a staged rollout.",
+      rationale: "It limits the impact of regressions.",
+    },
+  ],
+  open_questions: ["Which cohort goes first?"],
+  out_of_scope: ["Redesigning the deployment platform"],
+};
+
+describe("Grill-Me protocol", () => {
+  it("parses a valid fenced grill_questions payload", () => {
+    expect(parseGrillPayloads(`Before\n${fenced(questionBatch)}\nAfter`)).toEqual([
+      questionBatch,
+    ]);
+  });
+
+  it("parses a complete grill_brief payload", () => {
+    expect(parseGrillPayloads(fenced(brief))).toEqual([brief]);
+  });
+
+  it("ignores malformed JSON and schema-invalid payloads", () => {
+    const malformed = "```json\n{not valid json}\n```";
+    const incomplete = fenced({
+      type: "grill_brief",
+      goal_id: "goal-1",
+      why: "Why",
+    });
+
+    expect(parseGrillPayloads(`${malformed}\n${incomplete}`)).toEqual([]);
+  });
+
+  it("rejects duplicate question IDs", () => {
+    const duplicate = {
+      ...questionBatch,
+      questions: [questionBatch.questions[0], questionBatch.questions[0]],
+    };
+
+    expect(parseGrillPayloads(fenced(duplicate))).toEqual([]);
+  });
+
+  it("rejects empty question batches", () => {
+    expect(
+      parseGrillPayloads(fenced({ ...questionBatch, questions: [] })),
+    ).toEqual([]);
+  });
+
+  it.each(["single_choice", "multi_choice"])(
+    "rejects %s questions without options",
+    (kind) => {
+      const choiceWithoutOptions = {
+        ...questionBatch,
+        questions: [{ ...questionBatch.questions[0], kind, options: undefined }],
+      };
+
+      expect(parseGrillPayloads(fenced(choiceWithoutOptions))).toEqual([]);
+    },
+  );
+
+  it("rejects unsupported question kinds", () => {
+    const unsupported = {
+      ...questionBatch,
+      questions: [{ ...questionBatch.questions[0], kind: "ranking" }],
+    };
+
+    expect(parseGrillPayloads(fenced(unsupported))).toEqual([]);
+  });
+
+  it.each([0, -1, 1.5])("rejects non-positive or non-integer layer %s", (layer) => {
+    expect(parseGrillPayloads(fenced({ ...questionBatch, layer }))).toEqual([]);
+  });
+
+  it("returns only recognized valid fenced JSON blocks", () => {
+    const unknown = fenced({ type: "grill_answers", layer: 1, answers: [] });
+
+    expect(
+      parseGrillPayloads(`${unknown}\n${fenced(questionBatch)}\n${fenced(brief)}`),
+    ).toEqual([questionBatch, brief]);
+  });
+
+  it("builds one complete grill_answers payload", () => {
+    expect(
+      buildGrillAnswers(2, [
+        { id: "release", answer: "Staged rollout" },
+        {
+          id: "cohorts",
+          answer: ["Internal", "Beta"],
+          note: "Start small.",
+        },
+      ]),
+    ).toEqual({
+      type: "grill_answers",
+      layer: 2,
+      answers: [
+        { id: "release", answer: "Staged rollout" },
+        {
+          id: "cohorts",
+          answer: ["Internal", "Beta"],
+          note: "Start small.",
+        },
+      ],
+    });
+  });
+
+  it("injects the exact prompt, bound goal ID, and human message", () => {
+    expect(prependGrillPrompt("Discuss scope", "goal-1")).toBe(
+      `${GRILL_PROMPT}\n\nBound goal ID: goal-1\n\nHuman message:\nDiscuss scope`,
+    );
+  });
+});
