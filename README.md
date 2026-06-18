@@ -27,7 +27,7 @@ npm run build
 
 Produces `dist/worker.js` (server-side) and `dist/ui/index.js` (browser bundle).
 
-`@paperclipai/plugin-sdk@1.0.0` is still unpublished, so a clean install from npm cannot currently resolve this repository's declared SDK dependency. Local verification used Paperclip source revision `d47b4da655d5769abd5d34fdbdd088716797a7f2` from 2026-06-17, "Auto-build bundled plugins on install #8254". Use that pinned monorepo revision without committing local paths or a generated lockfile:
+`@paperclipai/plugin-sdk@1.0.0` is still unpublished, so a clean install from npm cannot currently resolve this repository's declared SDK dependency. Local verification used Paperclip source revision `d47b4da655d5769abd5d34fdbdd088716797a7f2` from 2026-06-18 UTC, "Auto-build bundled plugins on install #8254". Use that pinned monorepo revision without committing local paths or a generated lockfile:
 
 ```bash
 # In a Paperclip monorepo checkout
@@ -129,6 +129,8 @@ At the pinned Paperclip revision, source inspection shows that a manifest-declar
 - `server/src/services/plugin-tool-dispatcher.ts`
 - `packages/plugins/sdk/src/types.ts`, specifically `PluginToolsClient`, `PluginGoalsClient`, and `AgentSessionEvent`
 - `packages/plugins/sdk/src/worker-rpc-host.ts`
+- `server/src/services/agent-instructions.ts`
+- `server/src/routes/agents.ts`
 
 ### Required Agent Rule
 
@@ -136,21 +138,21 @@ Paperclip stores managed instruction bundles per agent, with `AGENTS.md` as the 
 
 The recommended general rule checks every goal before decomposition or delegation:
 
-> Before decomposing or delegating any goal, call `paperclip-chat:check_brief_status` with that goal's ID. If status is `none`, the goal is not marked and work may proceed. If status is `pending`, stop. If status is `locked`, proceed using the locked brief.
+> Before decomposing or delegating any goal, call `paperclip-chat:check_brief_status` with that goal's ID. If status is `none`, the goal is not marked and work may proceed. If status is `pending`, stop. If status is `locked`, re-read the current goal description, treat the content between `<!-- paperclip-chat:locked-brief:start -->` and `<!-- paperclip-chat:locked-brief:end -->` as the planning contract, and only then proceed.
 
 This produces explicit behavior for every result:
 
 - `none`: not marked for alignment, so the general rule may proceed
 - `pending`: stop and complete or await alignment
-- `locked`: proceed and use the locked brief as the planning contract
+- `locked`: re-read the current goal description and use the content between `<!-- paperclip-chat:locked-brief:start -->` and `<!-- paperclip-chat:locked-brief:end -->` as the planning contract before proceeding
 
 For organizations that invoke the check only for labeled or otherwise marked goals, keep the original Section 7 compatibility rule exactly:
 
 > Before decomposing or delegating a goal that requires alignment, call `paperclip-chat:check_brief_status` with that goal's ID. Stop unless the returned status is `locked`.
 
-Under that marked-goal rule, both `none` and `pending` must stop. Only `locked` may proceed. An optional central rule can also require agents to push back on unsound plans and concede only when the human explicitly overrules them. That behavior belongs in shared agent instructions and is outside this plugin. The plugin supplies the interview prompt and status signal, but it cannot enforce either rule in downstream agents.
+Under that marked-goal rule, both `none` and `pending` must stop. For `locked`, re-read the current goal description and use the content between the locked-brief markers as the contract before proceeding. Do not rely on stale goal context. The status tool returns only `status` and `lockedAt`; it does not return the brief. An optional central rule can also require agents to push back on unsound plans and concede only when the human explicitly overrules them. That behavior belongs in shared agent instructions and is outside this plugin. The plugin supplies the interview prompt and status signal, but it cannot enforce either rule in downstream agents.
 
-After wiring, inspect each affected agent's resolved instructions bundle and confirm the rule is present. Then run one smoke goal through all three statuses: confirm the chosen policy's behavior for `none`, mark it pending and confirm delegation stops, lock the brief and confirm delegation proceeds using that brief. These deployed checks have not been run for this release.
+After wiring, inspect each affected agent's resolved instructions bundle and confirm the rule is present. Then run one smoke goal through all three statuses: confirm the chosen policy's behavior for `none`, mark it pending and confirm delegation stops, lock the brief, refresh the goal, and confirm delegation uses the current marker-delimited brief. These deployed checks have not been run for this release.
 
 ## Plugin Capabilities
 
