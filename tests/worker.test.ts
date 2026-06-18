@@ -119,6 +119,7 @@ describe("worker Grill-Me integration", () => {
     expect(harness.getState({ scopeKind: "company", scopeId: companyId, stateKey: briefStateKey(goalId) })).toMatchObject({ status: "pending" });
     expect(harness.activity.filter((entry) => entry.entityId === goalId)).toHaveLength(1);
     expect(pendingEvents).toHaveLength(1);
+    expect(pendingEvents).toEqual([{ goalId, threadId: expect.any(String) }]);
 
     const locked = createLockedRecord(goalId, {
       type: "grill_brief", goal_id: goalId, why: "Why", what: "What", constraints: [],
@@ -129,6 +130,19 @@ describe("worker Grill-Me integration", () => {
     expect(harness.getState({ scopeKind: "company", scopeId: companyId, stateKey: briefStateKey(goalId) })).toEqual(locked);
   });
 
+  it("serializes concurrent pending transitions for one goal", async () => {
+    const pendingEvents: unknown[] = [];
+    harness.ctx.events.on("plugin.paperclip-chat.alignment.pending", async (event) => { pendingEvents.push(event.payload); });
+
+    await Promise.all([
+      createThread(harness, "grill", goalId),
+      createThread(harness, "grill", goalId),
+    ]);
+
+    expect(harness.activity.filter((entry) => entry.entityId === goalId)).toHaveLength(1);
+    expect(pendingEvents).toHaveLength(1);
+  });
+
   it("records the authenticated user as creator", async () => {
     const thread = await harness.performAction<ChatThread>("createThread", { companyId }, {
       actor: { type: "user", userId: "user-1" }, companyId,
@@ -137,11 +151,15 @@ describe("worker Grill-Me integration", () => {
     expect((await createThread(harness)).createdBy).toBeNull();
   });
 
-  it("records an authenticated agent actor as creator", async () => {
+  it("does not record non-user actors as creators", async () => {
     const thread = await harness.performAction<ChatThread>("createThread", { companyId }, {
       actor: { type: "agent", agentId: "agent-actor" }, companyId,
     });
-    expect(thread.createdBy).toBe("agent-actor");
+    const systemThread = await harness.performAction<ChatThread>("createThread", { companyId }, {
+      actor: { type: "system" }, companyId,
+    });
+    expect(thread.createdBy).toBeNull();
+    expect(systemThread.createdBy).toBeNull();
   });
 
   it("registers goals, normalized config, and company brief status data", async () => {
@@ -219,7 +237,135 @@ describe("worker Grill-Me integration", () => {
     const messages = await harness.getData<ChatMessage[]>("messages", { threadId: thread.id });
     expect(messages.filter((message) => message.role === "assistant")[0]?.metadata?.grillPayloads).toMatchObject([{ type: "grill_questions", layer: 1 }]);
     expect(notifications).toHaveLength(2);
+    expect(notifications).toEqual([
+      { goalId, threadId: thread.id, layer: 1, questionCount: 1 },
+      { goalId, threadId: thread.id, layer: 2, questionCount: 1 },
+    ]);
     expect(harness.activity.filter((entry) => entry.metadata?.event === "grill.awaiting_human")).toHaveLength(2);
+  });
+
+  it("persists question metadata before emitting awaiting-human", async () => {
+    const thread = await createThread(harness, "grill", goalId);
+    let messagesAtEvent: ChatMessage[] = [];
+    harness.ctx.events.on("plugin.paperclip-chat.grill.awaiting_human", async () => {
+      messagesAtEvent = await harness.getData<ChatMessage[]>("messages", { threadId: thread.id });
+    });
+    const text = `\`\`\`json\n${JSON.stringify({
+      type: "grill_questions", layer: 1, rationale: "Start",
+      questions: [{ id: "q1", question: "Ship?", recommendation: "Ship", kind: "free_text" }],
+      layers_remaining_estimate: 0,
+    })}\n\`\`\``;
+
+    await completeMessage(harness, thread, text);
+
+    expect(messagesAtEvent.at(-1)?.metadata?.grillPayloads).toMatchObject([
+      { type: "grill_questions", layer: 1 },
+    ]);
+  });
+
+  it("keeps persisted output and completes the thread when notification fails", async () => {
+    const thread = await createThread(harness, "grill", goalId);
+    const originalLog = harness.ctx.activity.log.bind(harness.ctx.activity);
+    harness.ctx.activity.log = async (entry) => {
+      if (entry.metadata?.event === "grill.awaiting_human") throw new Error("activity unavailable");
+      return originalLog(entry);
+    };
+    const text = `\`\`\`json\n${JSON.stringify({
+      type: "grill_questions", layer: 1, rationale: "Start",
+      questions: [{ id: "q1", question: "Ship?", recommendation: "Ship", kind: "free_text" }],
+      layers_remaining_estimate: 0,
+    })}\n\`\`\``;
+
+    await expect(completeMessage(harness, thread, text)).resolves.toBeUndefined();
+
+    const messages = await harness.getData<ChatMessage[]>("messages", { threadId: thread.id });
+    expect(messages.at(-1)?.metadata?.grillPayloads).toMatchObject([{ type: "grill_questions" }]);
+    expect((await harness.getData<ChatThread[]>("threads", { companyId })).find((item) => item.id === thread.id)?.status).toBe("idle");
+    expect(harness.logs).toContainEqual(expect.objectContaining({ level: "warn", message: expect.stringContaining("notification") }));
+  });
+
+  it("keeps persisted output when awaiting-human event delivery fails", async () => {
+    const thread = await createThread(harness, "grill", goalId);
+    const originalEmit = harness.ctx.events.emit.bind(harness.ctx.events);
+    harness.ctx.events.emit = async (name, cid, payload) => {
+      if (name === "grill.awaiting_human") throw new Error("event unavailable");
+      return originalEmit(name, cid, payload);
+    };
+    const text = `\`\`\`json\n${JSON.stringify({
+      type: "grill_questions", layer: 1, rationale: "Start",
+      questions: [{ id: "q1", question: "Ship?", recommendation: "Ship", kind: "free_text" }],
+      layers_remaining_estimate: 0,
+    })}\n\`\`\``;
+
+    await expect(completeMessage(harness, thread, text)).resolves.toBeUndefined();
+
+    const messages = await harness.getData<ChatMessage[]>("messages", { threadId: thread.id });
+    expect(messages.at(-1)?.metadata?.grillPayloads).toMatchObject([{ type: "grill_questions" }]);
+    expect((await harness.getData<ChatThread[]>("threads", { companyId })).find((item) => item.id === thread.id)?.status).toBe("idle");
+  });
+
+  it("serializes concurrent notifications for the same thread and layer", async () => {
+    const thread = await createThread(harness, "grill", goalId);
+    await completeMessage(harness, thread, "prime response");
+    const notifications: unknown[] = [];
+    harness.ctx.events.on("plugin.paperclip-chat.grill.awaiting_human", async (event) => { notifications.push(event.payload); });
+    const originalGet = harness.ctx.state.get.bind(harness.ctx.state);
+    harness.ctx.state.get = async (input) => {
+      const value = await originalGet(input);
+      if (input.stateKey.startsWith(`grill-awaiting-human:${thread.id}:`)) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      return value;
+    };
+    harness.ctx.agents.sessions.sendMessage = async (_sessionId, _cid, opts) => {
+      queueMicrotask(() => {
+        opts.onEvent?.({
+          sessionId: "session", eventType: "chunk", stream: "stdout",
+          message: `${JSON.stringify({ type: "assistant", message: { content: [{
+            type: "text",
+            text: `\`\`\`json\n${JSON.stringify({
+              type: "grill_questions", layer: 1, rationale: "Start",
+              questions: [{ id: "q1", question: "Ship?", recommendation: "Ship", kind: "free_text" }],
+              layers_remaining_estimate: 0,
+            })}\n\`\`\``,
+          }] } })}\n`,
+        });
+        opts.onEvent?.({ sessionId: "session", eventType: "done" });
+      });
+      return { runId: crypto.randomUUID() };
+    };
+
+    await Promise.all([
+      harness.performAction("sendMessage", { companyId, threadId: thread.id, message: "again-1" }),
+      harness.performAction("sendMessage", { companyId, threadId: thread.id, message: "again-2" }),
+    ]);
+
+    expect(notifications).toHaveLength(1);
+    expect(harness.activity.filter((entry) => entry.metadata?.event === "grill.awaiting_human")).toHaveLength(1);
+  });
+
+  it("persists a mismatched grill brief for review", async () => {
+    const thread = await createThread(harness, "grill", goalId);
+    const text = `\`\`\`json\n${JSON.stringify({
+      type: "grill_brief", goal_id: "another-goal", why: "Why", what: "What",
+      constraints: [], decisions: [], open_questions: [], out_of_scope: [],
+    })}\n\`\`\``;
+    await completeMessage(harness, thread, text);
+    const messages = await harness.getData<ChatMessage[]>("messages", { threadId: thread.id });
+    expect(messages.at(-1)?.metadata?.grillPayloads).toMatchObject([
+      { type: "grill_brief", goal_id: "another-goal" },
+    ]);
+  });
+
+  it("does not parse grill-looking output in a normal chat", async () => {
+    const thread = await createThread(harness);
+    const text = `\`\`\`json\n${JSON.stringify({
+      type: "grill_brief", goal_id: goalId, why: "Why", what: "What",
+      constraints: [], decisions: [], open_questions: [], out_of_scope: [],
+    })}\n\`\`\``;
+    await completeMessage(harness, thread, text);
+    const messages = await harness.getData<ChatMessage[]>("messages", { threadId: thread.id });
+    expect(messages.at(-1)?.metadata?.grillPayloads).toBeUndefined();
   });
 
   it.each(["ordinary prose", "```json\n{broken}\n```"]) ("keeps %s as normal grill text", async (text) => {

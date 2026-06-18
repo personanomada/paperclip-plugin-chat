@@ -14,6 +14,22 @@ import { selectPlanningAgent } from "./agent-selection.js";
 import { resolveCommand, type CustomSlashCommand } from "./commands.js";
 
 const PLUGIN_NAME = "paperclip-chat";
+const keyedSerialTails = new Map<string, Promise<void>>();
+
+async function serializeByKey<T>(key: string, operation: () => Promise<T>): Promise<T> {
+  const previous = keyedSerialTails.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const tail = previous.then(() => gate);
+  keyedSerialTails.set(key, tail);
+  await previous;
+  try {
+    return await operation();
+  } finally {
+    release();
+    if (keyedSerialTails.get(key) === tail) keyedSerialTails.delete(key);
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Claude stream-json parser
@@ -254,18 +270,20 @@ function normalizePluginConfig(raw: Record<string, unknown>): PluginChatConfig {
 }
 
 async function requireAlignment(ctx: PluginContext, companyId: string, goalId: string, threadId: string): Promise<boolean> {
-  const existing = await getBriefRecord(ctx, companyId, goalId);
-  if (briefStatus(existing) !== "none") return false;
-  await saveBriefRecord(ctx, companyId, createPendingRecord(goalId));
-  await ctx.activity.log({
-    companyId,
-    message: "Alignment interview pending",
-    entityType: "goal",
-    entityId: goalId,
-    metadata: { event: "alignment.pending", threadId },
+  return serializeByKey(`alignment:${companyId}:${goalId}`, async () => {
+    const existing = await getBriefRecord(ctx, companyId, goalId);
+    if (briefStatus(existing) !== "none") return false;
+    await saveBriefRecord(ctx, companyId, createPendingRecord(goalId));
+    await ctx.activity.log({
+      companyId,
+      message: "Alignment interview pending",
+      entityType: "goal",
+      entityId: goalId,
+      metadata: { event: "alignment.pending", threadId },
+    });
+    await ctx.events.emit("alignment.pending", companyId, { goalId, threadId });
+    return true;
   });
-  await ctx.events.emit("alignment.pending", companyId, { goalId, threadId });
-  return true;
 }
 
 async function notifyAwaitingHuman(
@@ -276,18 +294,20 @@ async function notifyAwaitingHuman(
   layer: number,
   questionCount: number,
 ): Promise<void> {
-  const key = awaitingHumanKey(threadId, layer);
-  const scope = { scopeKind: "company" as const, scopeId: companyId, stateKey: key };
-  if (await ctx.state.get(scope)) return;
-  await ctx.state.set(scope, true);
-  const payload = { goalId, threadId, layer, questionCount };
-  await ctx.activity.log({
-    companyId,
-    message: `Grill-Me layer ${layer} is awaiting human input`,
-    entityType: "goal", entityId: goalId,
-    metadata: { event: "grill.awaiting_human", threadId, layer, questionCount },
+  const stateKey = awaitingHumanKey(threadId, layer);
+  await serializeByKey(`awaiting:${companyId}:${stateKey}`, async () => {
+    const scope = { scopeKind: "company" as const, scopeId: companyId, stateKey };
+    if (await ctx.state.get(scope)) return;
+    await ctx.state.set(scope, true);
+    const payload = { goalId, threadId, layer, questionCount };
+    await ctx.activity.log({
+      companyId,
+      message: `Grill-Me layer ${layer} is awaiting human input`,
+      entityType: "goal", entityId: goalId,
+      metadata: { event: "grill.awaiting_human", threadId, layer, questionCount },
+    });
+    await ctx.events.emit("grill.awaiting_human", companyId, payload);
   });
-  await ctx.events.emit("grill.awaiting_human", companyId, payload);
 }
 
 function generateId(): string {
@@ -424,11 +444,7 @@ const plugin = definePlugin({
         adapterType,
         model,
         status: "idle",
-        createdBy: actionContext.actor.type === "user"
-          ? actionContext.actor.userId
-          : actionContext.actor.type === "agent"
-            ? actionContext.actor.agentId
-            : null,
+        createdBy: actionContext.actor.type === "user" ? actionContext.actor.userId : null,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
         mode,
@@ -687,16 +703,17 @@ const plugin = definePlugin({
 
       // Stream complete — save assistant message
       if (fullResponse || segments.segments.length > 0) {
+        const awaitingNotifications: Array<{ layer: number; questionCount: number }> = [];
         if (thread.mode === "grill" && thread.goalId) {
           const payloads = parseGrillPayloads(fullResponse);
           if (payloads.length > 0) {
             segments.grillPayloads = payloads;
             for (const payload of payloads) {
               if (payload.type === "grill_questions") {
-                await notifyAwaitingHuman(
-                  ctx, companyId, thread.goalId, threadId,
-                  payload.layer, payload.questions.length,
-                );
+                awaitingNotifications.push({
+                  layer: payload.layer,
+                  questionCount: payload.questions.length,
+                });
               }
             }
           }
@@ -712,6 +729,24 @@ const plugin = definePlugin({
         const updatedMsgs = await getMessages(ctx, threadId);
         updatedMsgs.push(assistantMsg);
         await saveMessages(ctx, threadId, updatedMsgs);
+
+        if (thread.goalId) {
+          for (const notification of awaitingNotifications) {
+            try {
+              await notifyAwaitingHuman(
+                ctx, companyId, thread.goalId, threadId,
+                notification.layer, notification.questionCount,
+              );
+            } catch (error) {
+              ctx.logger.warn("Grill-Me notification failed after message persistence", {
+                threadId,
+                goalId: thread.goalId,
+                layer: notification.layer,
+                error: error instanceof Error ? error.message : String(error),
+              });
+            }
+          }
+        }
       }
 
       // Mark thread idle
