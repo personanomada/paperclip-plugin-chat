@@ -23,6 +23,10 @@ describe("normalizeCommandName", () => {
       expect(() => normalizeCommandName(name)).toThrow();
     },
   );
+
+  it.each(["K", "Ｐlan"])("rejects a non-ASCII command name before lowercasing: %j", (name) => {
+    expect(() => normalizeCommandName(name)).toThrow();
+  });
 });
 
 describe("resolveCommand", () => {

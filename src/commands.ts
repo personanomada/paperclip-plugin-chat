@@ -9,15 +9,15 @@ export type ResolvedCommand =
   | { kind: "prompt"; prompt: string }
   | { kind: "action"; action: "grill" | "require_alignment" };
 
-const VALID_COMMAND_NAME = /^[a-z0-9_-]+$/;
+const VALID_COMMAND_NAME = /^[A-Za-z0-9_-]+$/;
 const ALLOWED_ACTIONS = new Set(["grill", "require_alignment"] as const);
 
 export function normalizeCommandName(name: string): string {
-  const normalized = name.trim().toLowerCase();
-  if (!VALID_COMMAND_NAME.test(normalized)) {
+  const trimmed = name.trim();
+  if (!VALID_COMMAND_NAME.test(trimmed)) {
     throw new Error("Command names may contain only ASCII letters, digits, underscores, and hyphens");
   }
-  return normalized;
+  return trimmed.toLowerCase();
 }
 
 function normalizeCommand(command: CustomSlashCommand): CustomSlashCommand {
