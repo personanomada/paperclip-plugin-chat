@@ -27,10 +27,11 @@ npm run build
 
 Produces `dist/worker.js` (server-side) and `dist/ui/index.js` (browser bundle).
 
-`@paperclipai/plugin-sdk@1.0.0` is still unpublished, so a clean install from npm cannot currently resolve this repository's declared SDK dependency. For local verification, use a Paperclip monorepo checkout without committing local paths or a generated lockfile:
+`@paperclipai/plugin-sdk@1.0.0` is still unpublished, so a clean install from npm cannot currently resolve this repository's declared SDK dependency. Local verification used Paperclip source revision `d47b4da655d5769abd5d34fdbdd088716797a7f2` from 2026-06-17, "Auto-build bundled plugins on install #8254". Use that pinned monorepo revision without committing local paths or a generated lockfile:
 
 ```bash
 # In a Paperclip monorepo checkout
+git checkout d47b4da655d5769abd5d34fdbdd088716797a7f2
 pnpm install --frozen-lockfile
 pnpm --filter @paperclipai/plugin-sdk build
 pnpm --filter @paperclipai/shared pack --pack-destination <pack-directory>
@@ -41,7 +42,7 @@ npm install --no-save --package-lock=false <pack-directory>/paperclipai-shared-*
 npm run build
 ```
 
-The standard build output remains `dist/worker.js` and `dist/ui/index.js`. Replace the tarball globs with the filenames produced by `pnpm pack` if your shell does not expand them.
+The standard build output remains `dist/worker.js` and `dist/ui/index.js`. Replace the tarball globs with the filenames produced by `pnpm pack` if your shell does not expand them. The Paperclip integration claims below were source-inspected at this revision, not smoke-tested in a deployed Paperclip host.
 
 ### Docker deployment
 
@@ -63,7 +64,7 @@ Hard refresh the browser after deploying — the server caches bundles with ETag
 
 ### Grill-Me Planning
 
-- Goal-bound interviews ask independent questions in dependency-layer batches and defer dependent questions until their prerequisites are resolved
+- The fixed planning prompt directs agents to ask independent questions in dependency-layer batches, defer dependent questions, show reasoned pushback, and concede only after an explicit human overrule. Automated tests verify the prompt and protocol; real-agent behavior still needs a deployed smoke test.
 - Every question shows the agent's recommendation; **Accept all recommendations** fills the batch but never submits it
 - One explicit submit sends one complete `grill_answers` payload for the current layer
 - The resulting `grill_brief` is reviewable before an explicit confirmation locks it to the goal
@@ -122,13 +123,34 @@ The runtime tool name is `paperclip-chat:check_brief_status`. It accepts:
 
 It returns `data.status` as `none`, `pending`, or `locked`, plus `data.lockedAt` as an ISO timestamp only for a locked brief. The response also includes the same data serialized in `content`. The tool is a coordination signal only. The plugin does not prevent another agent from decomposing or delegating a goal.
 
+At the pinned Paperclip revision, source inspection shows that a manifest-declared tool registered through `ctx.tools.register` is host-namespaced and exposed through the agent tool dispatcher. Cross-agent availability has not been smoke-tested in a deployed host. The inspected source was:
+
+- `doc/plugins/PLUGIN_SPEC.md`, section 11.3 for tool availability
+- `server/src/services/plugin-tool-dispatcher.ts`
+- `packages/plugins/sdk/src/types.ts`, specifically `PluginToolsClient`, `PluginGoalsClient`, and `AgentSessionEvent`
+- `packages/plugins/sdk/src/worker-rpc-host.ts`
+
 ### Required Agent Rule
 
-Add this rule to every agent and sub-agent that can decompose or delegate goals:
+Paperclip stores managed instruction bundles per agent, with `AGENTS.md` as the default entry file. Add the gate to every existing agent that can decompose or delegate, every sub-agent template or bundle those agents can launch, and the organization's canonical agent templates or source so future agents inherit the same policy. Paperclip exposes no plugin API or global instruction inheritance that this plugin can use to install the rule. Operators may use their deployment's Agent Instructions editor or instructions-bundle API or CLI. There is no universal UI path.
+
+The recommended general rule checks every goal before decomposition or delegation:
+
+> Before decomposing or delegating any goal, call `paperclip-chat:check_brief_status` with that goal's ID. If status is `none`, the goal is not marked and work may proceed. If status is `pending`, stop. If status is `locked`, proceed using the locked brief.
+
+This produces explicit behavior for every result:
+
+- `none`: not marked for alignment, so the general rule may proceed
+- `pending`: stop and complete or await alignment
+- `locked`: proceed and use the locked brief as the planning contract
+
+For organizations that invoke the check only for labeled or otherwise marked goals, keep the original Section 7 compatibility rule exactly:
 
 > Before decomposing or delegating a goal that requires alignment, call `paperclip-chat:check_brief_status` with that goal's ID. Stop unless the returned status is `locked`.
 
-An optional central rule can also require agents to push back on unsound plans and concede only when the human explicitly overrules them. That behavior belongs in shared agent instructions and is outside this plugin. The plugin supplies the interview prompt and status signal, but it cannot enforce either rule in downstream agents.
+Under that marked-goal rule, both `none` and `pending` must stop. Only `locked` may proceed. An optional central rule can also require agents to push back on unsound plans and concede only when the human explicitly overrules them. That behavior belongs in shared agent instructions and is outside this plugin. The plugin supplies the interview prompt and status signal, but it cannot enforce either rule in downstream agents.
+
+After wiring, inspect each affected agent's resolved instructions bundle and confirm the rule is present. Then run one smoke goal through all three statuses: confirm the chosen policy's behavior for `none`, mark it pending and confirm delegation stops, lock the brief and confirm delegation proceeds using that brief. These deployed checks have not been run for this release.
 
 ## Plugin Capabilities
 

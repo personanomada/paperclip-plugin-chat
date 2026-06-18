@@ -1,6 +1,6 @@
 # Grill-Me Acceptance Checklist
 
-Evidence recorded on 2026-06-18. Automated checks use the SDK test harness and pure protocol tests. No browser, live Paperclip deployment, or real-agent manual check was run.
+Evidence recorded on 2026-06-18. Automated checks use the SDK test harness and pure protocol tests. Paperclip integration assumptions were source-inspected at revision `d47b4da655d5769abd5d34fdbdd088716797a7f2` from 2026-06-17, "Auto-build bundled plugins on install #8254". No browser, live Paperclip deployment, cross-agent tool smoke test, or real-agent manual check was run.
 
 | # | Section 8 criterion | Status | Automated evidence | Manual step and result |
 |---|---|---|---|---|
@@ -29,9 +29,14 @@ Notification delivery is at-least-once. Durable per-channel checkpoints suppress
 
 ## VERIFY and Operational Wiring
 
-- Cross-agent tools held: a tool declared in the manifest and registered through `ctx.tools.register` is host-namespaced and available to all agents by default.
-- Goal description persistence held: `goals.update` accepts the updated description.
-- Raw stdout held: agent session events retain the assistant stdout text needed to reconstruct and parse fenced payloads.
+- Source-inspected Paperclip revision: `d47b4da655d5769abd5d34fdbdd088716797a7f2`, dated 2026-06-17, "Auto-build bundled plugins on install #8254". This was not a deployed-host smoke test.
+- Inspected paths: `doc/plugins/PLUGIN_SPEC.md` section 11.3, `server/src/services/plugin-tool-dispatcher.ts`, `packages/plugins/sdk/src/types.ts` (`PluginToolsClient`, `PluginGoalsClient`, and `AgentSessionEvent`), and `packages/plugins/sdk/src/worker-rpc-host.ts`.
+- Cross-agent tools held in source inspection: a tool declared in the manifest and registered through `ctx.tools.register` is host-namespaced and exposed to agents by default. Deployed cross-agent availability remains manual and not run.
+- Goal description persistence held in source inspection: `goals.update` accepts the updated description.
+- Raw stdout held in source inspection: agent session events retain the assistant stdout text needed to reconstruct and parse fenced payloads.
 - Persistence path: append or replace the marker-delimited `## Locked brief` section in the goal description, then store the authoritative record in company-scoped plugin state with `lockedBy` and `lockedAt`. There is no issue-comment fallback.
-- Required agent rule: before decomposing or delegating a goal that requires alignment, call `paperclip-chat:check_brief_status` with that goal's ID and stop unless the result is `locked`. This must be installed in every relevant agent and sub-agent. The plugin provides a signal and does not enforce the gate.
-- Packaging limitation: `@paperclipai/plugin-sdk@1.0.0` is still unpublished. The verified local workflow builds Paperclip monorepo source, packs `@paperclipai/shared` and `@paperclipai/plugin-sdk`, installs both tarballs with `npm install --no-save --package-lock=false`, and leaves repository dependency declarations and local paths unchanged.
+- Agent wiring: Paperclip stores per-agent managed instruction bundles with `AGENTS.md` as the default entry file. Install the rule in every existing decomposing or delegating agent, every sub-agent template or bundle, and the organization's canonical templates or source. Paperclip exposes no plugin API or global instruction inheritance that this plugin can use for this update. Use the deployment's Agent Instructions editor or instructions-bundle API or CLI; do not assume a universal UI path.
+- Recommended all-goals behavior: call `paperclip-chat:check_brief_status` before decomposing or delegating each goal. `none` means not marked and may proceed, `pending` means stop, and `locked` means proceed using the locked brief.
+- Original Section 7 compatibility text for marked-only policies: "Before decomposing or delegating a goal that requires alignment, call `paperclip-chat:check_brief_status` with that goal's ID. Stop unless the returned status is `locked`." Under this policy both `none` and `pending` stop.
+- Wiring verification, manual not run: inspect each affected agent's resolved instructions bundle for the rule. Run one smoke goal through `none`, `pending`, and `locked`; confirm the chosen `none` policy, confirm `pending` stops delegation, and confirm `locked` proceeds using the brief.
+- Packaging limitation: `@paperclipai/plugin-sdk@1.0.0` is still unpublished. The verified local workflow checks out the pinned Paperclip revision, builds monorepo source, packs `@paperclipai/shared` and `@paperclipai/plugin-sdk`, installs both tarballs with `npm install --no-save --package-lock=false`, and leaves repository dependency declarations and local paths unchanged.
